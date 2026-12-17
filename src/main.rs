@@ -12,8 +12,8 @@ use jiff::tz::TimeZone;
 use tokio::time::Instant;
 
 use mochi_sdk::{
-    ActivitySpec, Area, BubbleId, BubbleSpec, ModuleCommand, ModuleCtx, ModuleEvent, Priority,
-    Value, json,
+    ActivitySpec, Area, BubbleId, BubbleSpec, CallError, ModuleCommand, ModuleCtx, ModuleEvent,
+    Priority, Value, json,
 };
 use serde::{Deserialize, Serialize};
 
@@ -746,24 +746,7 @@ impl ChronoPlugin {
                     ));
                 }
 
-                let mut copied = false;
-                if let Ok(mut child) = std::process::Command::new("wl-copy")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                {
-                    use std::io::Write;
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(text.as_bytes());
-                    }
-                    let _ = child.wait();
-                    copied = true;
-                }
-
-                if copied {
-                    command.reply(Ok(()));
-                } else {
-                    command.answer(Ok(text));
-                }
+                copy_text(ctx, text, command);
             }
             "stopwatch_clear_history" => {
                 self.stopwatch.history.clear();
@@ -772,30 +755,13 @@ impl ChronoPlugin {
                 self.publish(ctx);
                 command.reply(Ok(()));
             }
-            "copy" => {
-                let text = command.args.str("text").unwrap_or_default().to_string();
-                if !text.is_empty() {
-                    let mut copied = false;
-                    if let Ok(mut child) = std::process::Command::new("wl-copy")
-                        .stdin(std::process::Stdio::piped())
-                        .spawn()
-                    {
-                        use std::io::Write;
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(text.as_bytes());
-                        }
-                        let _ = child.wait();
-                        copied = true;
-                    }
-                    if copied {
-                        command.reply(Ok(()));
-                    } else {
-                        command.answer(Ok(text.to_string()));
-                    }
-                } else {
-                    command.reply(Err("text required".into()));
+            "copy" => match command.args.str("text").filter(|text| !text.is_empty()) {
+                Some(text) => {
+                    let text = text.to_string();
+                    copy_text(ctx, text, command);
                 }
-            }
+                None => command.reply(Err("text required".into())),
+            },
             "launcher_search" => {
                 let query = command.args.str("query").unwrap_or("").trim();
                 let mut results = Vec::new();
@@ -1516,6 +1482,52 @@ fn capped_secs(secs: u64) -> Option<Duration> {
 fn capped_secs_f64(secs: f64) -> Option<Duration> {
     let duration = Duration::try_from_secs_f64(secs).ok()?;
     (duration <= MAX_DURATION).then_some(duration)
+}
+
+/// Copies `text` through the clipboard module, so its history has it, or
+/// with wl-copy when that module isn't enabled, then answers `command`
+/// with how it went. Runs on its own task: a slow clipboard doesn't hold
+/// up the plugin.
+fn copy_text(ctx: &ModuleCtx, text: String, command: ModuleCommand) {
+    let call = ctx.call("clipboard", "copy-text", &[&text]);
+    tokio::spawn(async move {
+        let result = match call.await {
+            Ok(()) => Ok(()),
+            Err(CallError::NotEnabled(_)) => wl_copy(&text).await,
+            Err(error) => Err(format!("the clipboard module couldn't copy: {error}")),
+        };
+        command.reply(result);
+    });
+}
+
+/// Hands `text` to wl-copy, which keeps serving it once this returns.
+async fn wl_copy(text: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = tokio::process::Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            format!("can't copy: enable the clipboard module or install wl-copy ({error})")
+        })?;
+    let mut stdin = child.stdin.take().ok_or("wl-copy has no stdin")?;
+    stdin
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|error| format!("wl-copy didn't take the text: {error}"))?;
+    drop(stdin);
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| format!("wl-copy: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("wl-copy failed ({status})"))
+    }
 }
 
 fn play_alarm(custom_sound: Option<&str>, volume: u32) {
