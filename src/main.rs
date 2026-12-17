@@ -2,7 +2,12 @@
 
 use std::collections::HashMap;
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+use jiff::Zoned;
+use jiff::fmt::strtime;
+use jiff::tz::TimeZone;
 use tokio::time::Instant;
 
 use mochi_sdk::{
@@ -400,8 +405,9 @@ impl ChronoPlugin {
         let action = command.action.clone();
         match action.as_str() {
             "status" => {
-                let (time_str, date_str, _, _, _, _) =
-                    current_local_time(&self.settings.clock_format);
+                let here = Zoned::now();
+                let time_str = strftime(&self.settings.clock_format, &here);
+                let date_str = strftime(DATE_FORMAT, &here);
                 let sw_desc = if self.stopwatch.running {
                     let state = if self.stopwatch.paused {
                         "paused"
@@ -561,7 +567,7 @@ impl ChronoPlugin {
                 command.reply(Ok(()));
             }
             "stopwatch_reset" => {
-                let (time_str, _, _, _, _, _) = current_local_time("%H:%M:%S");
+                let time_str = strftime("%H:%M:%S", &Zoned::now());
                 self.stopwatch.reset(&time_str);
                 self.sync_bubble(ctx);
                 self.publish(ctx);
@@ -742,7 +748,7 @@ impl ChronoPlugin {
                 } else if id == "sw_lap" {
                     self.stopwatch.lap();
                 } else if id == "sw_reset" {
-                    let (time_str, _, _, _, _, _) = current_local_time("%H:%M:%S");
+                    let time_str = strftime("%H:%M:%S", &Zoned::now());
                     self.stopwatch.reset(&time_str);
                 } else if id == "timer_stop_all" {
                     self.timers.clear();
@@ -931,12 +937,15 @@ impl ChronoPlugin {
     }
 
     fn publish(&self, ctx: &ModuleCtx) {
-        let (time_str, date_str, local_gmtoff, h, m, s) =
-            current_local_time(&self.settings.clock_format);
+        let here = Zoned::now();
+        let (h, m, s) = (
+            u32::from(here.hour().unsigned_abs()),
+            u32::from(here.minute().unsigned_abs()),
+            u32::from(here.second().unsigned_abs()),
+        );
         let sw_elapsed = self.stopwatch.elapsed();
-
-        let (world_clocks_map, available_cities) =
-            get_world_clocks(&self.settings.clock_format, local_gmtoff);
+        let world_clocks_map =
+            world_clocks(&self.selected_cities, &self.settings.clock_format, &here);
 
         let primary = self.primary_timer();
         let timer_state = if let Some(p) = primary {
@@ -973,14 +982,14 @@ impl ChronoPlugin {
         let state = json!({
             "mode": self.mode,
             "clock": {
-                "time": time_str,
-                "date": date_str,
+                "time": strftime(&self.settings.clock_format, &here),
+                "date": strftime(DATE_FORMAT, &here),
                 "hours": h,
                 "minutes": m,
                 "seconds": s,
                 "day_progress": ((h * 3600 + m * 60 + s) as f64) / 86400.0,
                 "world_clocks": json!(world_clocks_map),
-                "available_cities": available_cities,
+                "available_cities": city_catalog(),
                 "selected_cities": self.selected_cities,
             },
             "stopwatch": {
@@ -1003,53 +1012,16 @@ impl ChronoPlugin {
     }
 }
 
-fn current_local_time(format: &str) -> (String, String, i64, u32, u32, u32) {
-    let now = std::time::SystemTime::now();
-    let epoch = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = epoch.as_secs() as i64;
-    unsafe {
-        let mut tm = std::mem::zeroed();
-        libc::localtime_r(&secs, &mut tm);
-
-        let mut time_buf = [0u8; 64];
-        let c_fmt = std::ffi::CString::new(format)
-            .unwrap_or_else(|_| std::ffi::CString::new("%H:%M:%S").unwrap());
-        let t_len = libc::strftime(
-            time_buf.as_mut_ptr() as *mut libc::c_char,
-            time_buf.len(),
-            c_fmt.as_ptr(),
-            &tm,
-        );
-        let formatted_time = if t_len > 0 {
-            String::from_utf8_lossy(&time_buf[..t_len]).to_string()
-        } else {
-            "00:00:00".to_string()
-        };
-
-        let mut date_buf = [0u8; 128];
-        let d_fmt = std::ffi::CString::new("%A, %B %e, %Y").unwrap();
-        let d_len = libc::strftime(
-            date_buf.as_mut_ptr() as *mut libc::c_char,
-            date_buf.len(),
-            d_fmt.as_ptr(),
-            &tm,
-        );
-        let formatted_date = if d_len > 0 {
-            String::from_utf8_lossy(&date_buf[..d_len]).to_string()
-        } else {
-            String::new()
-        };
-
-        (
-            formatted_time,
-            formatted_date,
-            tm.tm_gmtoff,
-            tm.tm_hour as u32,
-            tm.tm_min as u32,
-            tm.tm_sec as u32,
-        )
-    }
+/// `zoned` as `format`, strftime-style, falling back to `%H:%M:%S` when
+/// the format has something jiff can't write.
+fn strftime(format: &str, zoned: &Zoned) -> String {
+    strtime::format(format, zoned)
+        .or_else(|_| strtime::format("%H:%M:%S", zoned))
+        .unwrap_or_default()
 }
+
+/// The day as the clock writes it, like `Thursday, December 17, 2026`.
+const DATE_FORMAT: &str = "%A, %B %-d, %Y";
 
 struct CityDef {
     id: &'static str,
@@ -1131,77 +1103,38 @@ const WORLD_CITIES: &[CityDef] = &[
     CityDef { id: "honolulu", city: "Honolulu", country: "United States (Hawaii)", timezone: "Pacific/Honolulu" },
 ];
 
-unsafe extern "C" {
-    fn tzset();
+/// Every city the picker offers, the same every time: built once.
+fn city_catalog() -> &'static Value {
+    static CATALOG: LazyLock<Value> = LazyLock::new(|| {
+        WORLD_CITIES
+            .iter()
+            .map(|city| {
+                json!({
+                    "id": city.id,
+                    "city": city.city,
+                    "country": city.country,
+                    "timezone": city.timezone,
+                })
+            })
+            .collect()
+    });
+    &CATALOG
 }
 
-fn get_world_clocks(format: &str, local_gmtoff: i64) -> (HashMap<String, Value>, Vec<Value>) {
-    let now = std::time::SystemTime::now();
-    let epoch = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = epoch.as_secs() as i64;
+/// The time in each of the `selected` cities, by id, next to `here`. Reads
+/// the zones with jiff, which caches them: nothing touches `TZ`. A city
+/// whose zone the system lacks is left out.
+fn world_clocks(selected: &[String], format: &str, here: &Zoned) -> HashMap<String, Value> {
+    let now = here.timestamp();
+    selected
+        .iter()
+        .filter_map(|id| {
+            let city = WORLD_CITIES.iter().find(|city| city.id == id)?;
+            let zone = TimeZone::get(city.timezone).ok()?;
+            let there = now.to_zoned(zone);
 
-    let mut local_tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut local_tm);
-    }
-
-    let mut map = HashMap::new();
-    let mut available = Vec::with_capacity(WORLD_CITIES.len());
-
-    for city in WORLD_CITIES {
-        available.push(json!({
-            "id": city.id,
-            "city": city.city,
-            "country": city.country,
-            "timezone": city.timezone,
-        }));
-
-        unsafe {
-            let orig_tz = libc::getenv(b"TZ\0".as_ptr() as *const libc::c_char);
-            let orig_tz_str = if !orig_tz.is_null() {
-                Some(std::ffi::CStr::from_ptr(orig_tz).to_bytes().to_vec())
-            } else {
-                None
-            };
-
-            let c_tz = std::ffi::CString::new(city.timezone).unwrap();
-            libc::setenv(b"TZ\0".as_ptr() as *const libc::c_char, c_tz.as_ptr(), 1);
-            tzset();
-
-            let mut tm = std::mem::zeroed();
-            libc::localtime_r(&secs, &mut tm);
-
-            let mut time_buf = [0u8; 64];
-            let c_fmt = std::ffi::CString::new(format)
-                .unwrap_or_else(|_| std::ffi::CString::new("%H:%M:%S").unwrap());
-            let t_len = libc::strftime(
-                time_buf.as_mut_ptr() as *mut libc::c_char,
-                time_buf.len(),
-                c_fmt.as_ptr(),
-                &tm,
-            );
-            let time_str = if t_len > 0 {
-                String::from_utf8_lossy(&time_buf[..t_len]).to_string()
-            } else {
-                "00:00:00".to_string()
-            };
-
-            let mut date_buf = [0u8; 64];
-            let d_fmt = std::ffi::CString::new("%a, %b %e").unwrap();
-            let d_len = libc::strftime(
-                date_buf.as_mut_ptr() as *mut libc::c_char,
-                date_buf.len(),
-                d_fmt.as_ptr(),
-                &tm,
-            );
-            let date_str = if d_len > 0 {
-                String::from_utf8_lossy(&date_buf[..d_len]).to_string()
-            } else {
-                String::new()
-            };
-
-            let diff_secs = tm.tm_gmtoff - local_gmtoff;
-            let diff_hours = diff_secs / 3600;
+            let diff_hours =
+                (there.offset().seconds() - here.offset().seconds()) / 3600;
             let diff_str = if diff_hours == 0 {
                 "Same time".to_string()
             } else if diff_hours > 0 {
@@ -1209,48 +1142,29 @@ fn get_world_clocks(format: &str, local_gmtoff: i64) -> (HashMap<String, Value>,
             } else {
                 format!("{diff_hours} hrs")
             };
-
-            let rel_day = if tm.tm_year == local_tm.tm_year {
-                if tm.tm_yday == local_tm.tm_yday {
-                    "Today"
-                } else if tm.tm_yday > local_tm.tm_yday {
-                    "Tomorrow"
-                } else {
-                    "Yesterday"
-                }
-            } else if tm.tm_year > local_tm.tm_year {
-                "Tomorrow"
-            } else {
-                "Yesterday"
+            let rel_day = match there.date().cmp(&here.date()) {
+                std::cmp::Ordering::Less => "Yesterday",
+                std::cmp::Ordering::Equal => "Today",
+                std::cmp::Ordering::Greater => "Tomorrow",
             };
 
-            if let Some(orig) = orig_tz_str {
-                let c_orig = std::ffi::CString::new(orig).unwrap();
-                libc::setenv(b"TZ\0".as_ptr() as *const libc::c_char, c_orig.as_ptr(), 1);
-            } else {
-                libc::unsetenv(b"TZ\0".as_ptr() as *const libc::c_char);
-            }
-            tzset();
-
-            map.insert(
+            Some((
                 city.id.to_string(),
                 json!({
                     "id": city.id,
                     "city": city.city,
                     "country": city.country,
                     "timezone": city.timezone,
-                    "time": time_str,
-                    "date": date_str,
+                    "time": strftime(format, &there),
+                    "date": strftime("%a, %b %-d", &there),
                     "offset": diff_str,
                     "relative_day": rel_day,
-                    "hours": tm.tm_hour,
-                    "minutes": tm.tm_min,
+                    "hours": there.hour(),
+                    "minutes": there.minute(),
                 }),
-            );
-        }
-    }
-
-    (map, available)
+            ))
+        })
+        .collect()
 }
 
 fn format_tenths(d: Duration) -> String {
@@ -1635,6 +1549,29 @@ mod tests {
             ActiveTimer::new("t2".into(), String::new(), secs(600)),
         ]);
         assert_eq!(plugin.primary_timer().unwrap().id, "t2");
+    }
+
+    #[test]
+    fn world_clocks_read_zones_without_touching_tz() {
+        let here = jiff::Timestamp::from_second(1_765_000_000)
+            .unwrap()
+            .to_zoned(TimeZone::get("Europe/Paris").unwrap());
+        let selected = vec!["tokyo".to_string(), "nowhere".to_string()];
+        let clocks = world_clocks(&selected, "%H:%M", &here);
+        assert_eq!(clocks.len(), 1, "unknown ids are left out");
+        let tokyo = &clocks["tokyo"];
+        // 2025-12-06 06:46 in Paris is 14:46 in Tokyo.
+        assert_eq!(tokyo["time"], "14:46");
+        assert_eq!(tokyo["relative_day"], "Today");
+        assert_eq!(tokyo["offset"], "+8 hrs");
+    }
+
+    #[test]
+    fn a_format_jiff_cannot_write_falls_back() {
+        let here = jiff::Timestamp::UNIX_EPOCH.to_zoned(TimeZone::UTC);
+        assert_eq!(strftime("%H:%M:%S", &here), "00:00:00");
+        assert_eq!(strftime("%!", &here), "00:00:00");
+        assert_eq!(strftime(DATE_FORMAT, &here), "Thursday, January 1, 1970");
     }
 
     #[test]
