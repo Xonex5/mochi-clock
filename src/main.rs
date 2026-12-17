@@ -317,6 +317,21 @@ struct ChronoPlugin {
 }
 
 impl ChronoPlugin {
+    /// The timer `id` names, or the active one without an id.
+    fn timer_index(&self, id: Option<&str>) -> Result<usize, String> {
+        match id {
+            Some(id) => self
+                .timers
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or_else(|| format!("no timer with id '{id}'")),
+            None => self
+                .primary_timer()
+                .and_then(|primary| self.timers.iter().position(|t| t.id == primary.id))
+                .ok_or_else(|| "no timer is running".to_string()),
+        }
+    }
+
     fn primary_timer(&self) -> Option<&ActiveTimer> {
         self.timers
             .iter()
@@ -338,7 +353,7 @@ fn main() -> ExitCode {
 
 async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
     let settings: Settings = ctx.settings()?;
-    let init_volume = settings.alarm_volume;
+    let init_volume = settings.alarm_volume.min(100);
     let mut plugin = ChronoPlugin {
         settings,
         mode: "timer".to_string(),
@@ -469,22 +484,21 @@ impl ChronoPlugin {
                 self.publish(ctx);
                 command.reply(Ok(()));
             }
-            "timer_pause" => {
-                let id_opt = command.args.str("id");
-                if let Some(id) = id_opt {
-                    if let Some(t) = self.timers.iter_mut().find(|t| t.id == id) {
-                        t.toggle_pause();
-                    }
-                } else if let Some(t) = self.primary_timer_mut() {
-                    t.toggle_pause();
+            "timer_pause" => match self.timer_index(command.args.str("id")) {
+                Ok(index) => {
+                    self.timers[index].toggle_pause();
+                    self.sync_bubble(ctx);
+                    self.publish(ctx);
+                    command.reply(Ok(()));
                 }
-                self.sync_bubble(ctx);
-                self.publish(ctx);
-                command.reply(Ok(()));
-            }
+                Err(error) => command.reply(Err(error)),
+            },
             "timer_stop" => {
-                let id_opt = command.args.str("id");
-                if let Some(id) = id_opt {
+                if let Some(id) = command.args.str("id") {
+                    if let Err(error) = self.timer_index(Some(id)) {
+                        command.reply(Err(error));
+                        return;
+                    }
                     self.timers.retain(|t| t.id != id);
                 } else {
                     self.timers.clear();
@@ -494,27 +508,24 @@ impl ChronoPlugin {
                 command.reply(Ok(()));
             }
             "timer_add" => {
-                let dur_str = command.args.str("duration").map(|s| s.to_string());
-                if let Some(ref s) = dur_str {
-                    if let Some(extra) = parse_duration(s) {
-                        let id_opt = command.args.str("id");
-                        if let Some(id) = id_opt {
-                            if let Some(t) = self.timers.iter_mut().find(|t| t.id == id) {
-                                t.add(extra);
-                            }
-                        } else if let Some(t) = self.primary_timer_mut() {
-                            t.add(extra);
-                        }
+                let Some(s) = command.args.str("duration") else {
+                    command.reply(Err("duration argument required".into()));
+                    return;
+                };
+                let Some(extra) = parse_duration(s) else {
+                    let error =
+                        format!("invalid duration '{s}': use e.g. 1m, 30s, 1h30 (99h at most)");
+                    command.reply(Err(error));
+                    return;
+                };
+                match self.timer_index(command.args.str("id")) {
+                    Ok(index) => {
+                        self.timers[index].add(extra);
                         self.sync_bubble(ctx);
                         self.publish(ctx);
                         command.reply(Ok(()));
-                    } else {
-                        command.reply(Err(format!(
-                            "invalid duration '{s}': use e.g. 1m, 30s, 1h30 (99h at most)"
-                        )));
                     }
-                } else {
-                    command.reply(Err("duration argument required".into()));
+                    Err(error) => command.reply(Err(error)),
                 }
             }
             "timer_volume" => {
@@ -745,6 +756,11 @@ impl ChronoPlugin {
             "clock_add_city" => {
                 let city_opt = command.args.str("city");
                 if let Some(c) = city_opt {
+                    if !WORLD_CITIES.iter().any(|city| city.id == c) {
+                        let error = format!("unknown city '{c}'");
+                        command.reply(Err(error));
+                        return;
+                    }
                     if !self.selected_cities.iter().any(|x| x == c) {
                         self.selected_cities.push(c.to_string());
                     }
