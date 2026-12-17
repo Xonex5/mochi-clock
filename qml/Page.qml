@@ -132,6 +132,62 @@ Item {
         feedbackTimer.restart();
     }
 
+    // The global keys from config.toml, with the action each runs.
+    readonly property var globalBinds: [
+        { "keys": root.globalKeyPause, "action": "stopwatch_pause" },
+        { "keys": root.globalKeyLap, "action": "stopwatch_lap" },
+        { "keys": root.globalKeyReset, "action": "stopwatch_reset" }
+    ]
+
+    // A modifier as `compositor` spells it; one it doesn't know stays as
+    // written.
+    function modifierFor(compositor, modifier) {
+        const names = {
+            "hyprland": { "super": "SUPER", "shift": "SHIFT", "ctrl": "CTRL", "alt": "ALT" },
+            "sway": { "super": "Mod4", "shift": "Shift", "ctrl": "Ctrl", "alt": "Mod1" },
+            "niri": { "super": "Super", "shift": "Shift", "ctrl": "Ctrl", "alt": "Alt" },
+            "river": { "super": "Mod4", "shift": "Shift", "ctrl": "Control", "alt": "Mod1" }
+        }[compositor];
+        const aliases = { "mod4": "super", "meta": "super", "win": "super", "logo": "super", "control": "ctrl", "mod1": "alt" };
+        const lower = modifier.toLowerCase();
+        return names[aliases[lower] ?? lower] ?? modifier;
+    }
+
+    // One bind line per global key, like "Super+Shift+K", for
+    // `compositor`: what the snippet shows and Copy copies.
+    function bindLines(compositor) {
+        return root.globalBinds.map(bind => {
+            const parts = bind.keys.split("+").map(part => part.trim()).filter(part => part !== "");
+            const key = parts.pop() ?? "";
+            const mods = parts.map(mod => root.modifierFor(compositor, mod));
+            const command = `mochi ipc chrono ${bind.action}`;
+            switch (compositor) {
+            case "hyprland":
+                return `bind = ${mods.join(" ")}, ${key.length === 1 ? key.toUpperCase() : key}, exec, ${command}`;
+            case "sway":
+                return `bindsym ${mods.concat([key.length === 1 ? key.toLowerCase() : key]).join("+")} exec ${command}`;
+            case "niri":
+                return `${mods.concat([key]).join("+")} { spawn "mochi" "ipc" "chrono" "${bind.action}"; }`;
+            default:
+                return `riverctl map normal ${mods.length > 0 ? mods.join("+") : "None"} ${key} spawn "${command}"`;
+            }
+        }).join("\n");
+    }
+
+    // Where the lines go, as a comment in that file's syntax.
+    function bindHeader(compositor) {
+        switch (compositor) {
+        case "hyprland":
+            return "# ~/.config/hypr/hyprland.conf";
+        case "sway":
+            return "# ~/.config/sway/config";
+        case "niri":
+            return "// ~/.config/niri/config.kdl, inside binds { }";
+        default:
+            return "# ~/.config/river/init";
+        }
+    }
+
     // The 12h/24h switch: config.toml's clock_24h until it's picked.
     property var picked12h: null
     readonly property bool use12hFormat: picked12h ?? (clock.twelve_hour ?? false)
@@ -1187,7 +1243,7 @@ Item {
 
                                     Text {
                                         anchors.horizontalCenter: parent.horizontalCenter
-                                        text: "Press [L] or Super+Shift+K while running"
+                                        text: root.showGlobalShortcuts ? `Press [L] or ${root.globalKeyLap} while running` : "Press [L] while running"
                                         color: Theme.muted
                                         font.pixelSize: Theme.textCaption
                                         font.family: Theme.fontFamily
@@ -2001,6 +2057,32 @@ Item {
             }
         }
 
+    // What was just copied, for copies outside the setup dialog, which
+    // shows its own.
+    Rectangle {
+        visible: root.copiedFeedback !== "" && !root.showShortcutsGuide
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 16
+        anchors.horizontalCenter: parent.horizontalCenter
+        z: 998
+        height: 30
+        radius: 15
+        width: toastText.implicitWidth + 28
+        color: Theme.raised
+        border.width: 1
+        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.4)
+
+        Text {
+            id: toastText
+            anchors.centerIn: parent
+            text: root.copiedFeedback
+            color: Theme.accent
+            font.pixelSize: 11
+            font.family: Theme.fontFamily
+            font.weight: Font.DemiBold
+        }
+    }
+
     // ================= GLOBAL SHORTCUTS SETUP MODAL =================
     Rectangle {
         id: shortcutsGuideOverlay
@@ -2275,17 +2357,7 @@ Item {
                             font.pixelSize: 10
                             font.family: Theme.displayFamily
                             color: Theme.foreground
-                            text: {
-                                if (shortcutsGuideBox.selectedComp === "hyprland") {
-                                    return "# ~/.config/hypr/hyprland.conf\nbind = SUPER, K, exec, mochi ipc chrono stopwatch_pause\nbind = SUPER SHIFT, K, exec, mochi ipc chrono stopwatch_lap\nbind = SUPER CTRL, R, exec, mochi ipc chrono stopwatch_reset";
-                                } else if (shortcutsGuideBox.selectedComp === "sway") {
-                                    return "# ~/.config/sway/config\nbindsym $mod+k exec mochi ipc chrono stopwatch_pause\nbindsym $mod+Shift+k exec mochi ipc chrono stopwatch_lap\nbindsym $mod+Ctrl+r exec mochi ipc chrono stopwatch_reset";
-                                } else if (shortcutsGuideBox.selectedComp === "niri") {
-                                    return "// ~/.config/niri/config.kdl\nMod+K { spawn \"mochi\" \"ipc\" \"chrono\" \"stopwatch_pause\"; }\nMod+Shift+K { spawn \"mochi\" \"ipc\" \"chrono\" \"stopwatch_lap\"; }\nMod+Ctrl+R { spawn \"mochi\" \"ipc\" \"chrono\" \"stopwatch_reset\"; }";
-                                } else {
-                                    return "// ~/.config/river/init\nriverctl map normal Mod4 K spawn \"mochi ipc chrono stopwatch_pause\"\nriverctl map normal Mod4+Shift K spawn \"mochi ipc chrono stopwatch_lap\"\nriverctl map normal Mod4+Control R spawn \"mochi ipc chrono stopwatch_reset\"";
-                                }
-                            }
+                            text: `${root.bindHeader(shortcutsGuideBox.selectedComp)}\n${root.bindLines(shortcutsGuideBox.selectedComp)}`
                         }
 
                         Button {
@@ -2297,19 +2369,7 @@ Item {
                             icon: "copy"
                             tone: "ghost"
                             height: 22
-                            onClicked: {
-                                let snip = "";
-                                if (shortcutsGuideBox.selectedComp === "hyprland") {
-                                    snip = "bind = SUPER, K, exec, mochi ipc chrono stopwatch_pause\nbind = SUPER SHIFT, K, exec, mochi ipc chrono stopwatch_lap\nbind = SUPER CTRL, R, exec, mochi ipc chrono stopwatch_reset";
-                                } else if (shortcutsGuideBox.selectedComp === "sway") {
-                                    snip = "bindsym $mod+k exec mochi ipc chrono stopwatch_pause\nbindsym $mod+Shift+k exec mochi ipc chrono stopwatch_lap\nbindsym $mod+Ctrl+r exec mochi ipc chrono stopwatch_reset";
-                                } else if (shortcutsGuideBox.selectedComp === "niri") {
-                                    snip = 'Mod+K { spawn "mochi" "ipc" "chrono" "stopwatch_pause"; }\nMod+Shift+K { spawn "mochi" "ipc" "chrono" "stopwatch_lap"; }\nMod+Ctrl+R { spawn "mochi" "ipc" "chrono" "stopwatch_reset"; }';
-                                } else {
-                                    snip = 'riverctl map normal Mod4 K spawn "mochi ipc chrono stopwatch_pause"\nriverctl map normal Mod4+Shift K spawn "mochi ipc chrono stopwatch_lap"\nriverctl map normal Mod4+Control R spawn "mochi ipc chrono stopwatch_reset"';
-                                }
-                                root.copyToClipboard(snip, `${shortcutsGuideBox.selectedComp} config`);
-                            }
+                            onClicked: root.copyToClipboard(root.bindLines(shortcutsGuideBox.selectedComp), `${shortcutsGuideBox.selectedComp} config`)
                         }
                     }
 
@@ -2317,7 +2377,7 @@ Item {
                     Text {
                         width: parent.width
                         wrapMode: Text.WordWrap
-                        text: "To display your global keys in the stopwatch table, add to ~/.config/mochi/config.toml:\n[module.chrono]\nshow_global_shortcuts = true"
+                        text: "To display your global keys in the stopwatch table, add to ~/.config/mochi/config.toml:\n[module.chrono]\nshow_global_shortcuts = true\nSet global_key_pause, global_key_lap and global_key_reset there to change the keys shown here and in these snippets."
                         color: Theme.muted
                         font.pixelSize: 10
                         font.family: Theme.fontFamily
