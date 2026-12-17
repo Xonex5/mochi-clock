@@ -2147,7 +2147,7 @@ Item {
                             Text {
                                 text: "Global Shortcuts Setup"
                                 color: Theme.foreground
-                                font.pixelSize: Theme.textSubheading
+                                font.pixelSize: Theme.textTitle
                                 font.family: Theme.fontFamily
                                 font.weight: Font.Bold
                                 anchors.verticalCenter: parent.verticalCenter
