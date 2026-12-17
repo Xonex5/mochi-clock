@@ -475,10 +475,8 @@ impl ChronoPlugin {
                     }
                 } else {
                     (
-                        Duration::from_secs(
-                            self.settings.default_timer_minutes.saturating_mul(60),
-                        )
-                        .min(MAX_DURATION),
+                        Duration::from_secs(self.settings.default_timer_minutes.saturating_mul(60))
+                            .min(MAX_DURATION),
                         None,
                     )
                 };
@@ -1030,6 +1028,7 @@ struct CityDef {
     timezone: &'static str,
 }
 
+#[rustfmt::skip]
 const WORLD_CITIES: &[CityDef] = &[
     // Americas
     CityDef { id: "new_york", city: "New York", country: "United States", timezone: "America/New_York" },
@@ -1133,8 +1132,7 @@ fn world_clocks(selected: &[String], format: &str, here: &Zoned) -> HashMap<Stri
             let zone = TimeZone::get(city.timezone).ok()?;
             let there = now.to_zoned(zone);
 
-            let diff_hours =
-                (there.offset().seconds() - here.offset().seconds()) / 3600;
+            let diff_hours = (there.offset().seconds() - here.offset().seconds()) / 3600;
             let diff_str = if diff_hours == 0 {
                 "Same time".to_string()
             } else if diff_hours > 0 {
@@ -1302,8 +1300,14 @@ fn parse_duration_and_label(input: &str) -> Option<(Duration, Option<String>)> {
         // A bare unit needs a number before it; a second bare number
         // can't follow the first.
         let fits = |piece: &Piece, pending: Option<f64>| match piece {
-            Piece { number: None, unit: Some(_) } => pending.is_some(),
-            Piece { number: Some(_), unit: None } => pending.is_none(),
+            Piece {
+                number: None,
+                unit: Some(_),
+            } => pending.is_some(),
+            Piece {
+                number: Some(_),
+                unit: None,
+            } => pending.is_none(),
             _ => true,
         };
         let mut waiting = pending;
@@ -1312,25 +1316,40 @@ fn parse_duration_and_label(input: &str) -> Option<(Duration, Option<String>)> {
                 break 'tokens;
             }
             waiting = match piece {
-                Piece { number: Some(n), unit: None } => Some(*n),
+                Piece {
+                    number: Some(n),
+                    unit: None,
+                } => Some(*n),
                 _ => None,
             };
         }
         for piece in pieces {
             match piece {
-                Piece { number: Some(n), unit: Some(unit) } => {
+                Piece {
+                    number: Some(n),
+                    unit: Some(unit),
+                } => {
                     if let Some(bare) = pending.take() {
                         secs += bare * last_unit.map_or(60.0, next_unit);
                     }
                     secs += n * unit;
                     last_unit = Some(unit);
                 }
-                Piece { number: Some(n), unit: None } => pending = Some(n),
-                Piece { number: None, unit: Some(unit) } => {
+                Piece {
+                    number: Some(n),
+                    unit: None,
+                } => pending = Some(n),
+                Piece {
+                    number: None,
+                    unit: Some(unit),
+                } => {
                     secs += pending.take().unwrap_or_default() * unit;
                     last_unit = Some(unit);
                 }
-                Piece { number: None, unit: None } => unreachable!("pieces never makes one"),
+                Piece {
+                    number: None,
+                    unit: None,
+                } => unreachable!("pieces never makes one"),
             }
         }
         used += 1;
@@ -1486,7 +1505,9 @@ mod tests {
 
     #[test]
     fn nonsense_is_not_a_duration() {
-        for input in ["", "   ", "Tea", "min", "0", "0m", "0:00", "5x", "1.2.3m", "-5m", "1:2:3:4", "5m!"] {
+        for input in [
+            "", "   ", "Tea", "min", "0", "0m", "0:00", "5x", "1.2.3m", "-5m", "1:2:3:4", "5m!",
+        ] {
             assert_eq!(parse_duration_and_label(input), None, "{input:?}");
         }
         // timer_add takes a duration alone.
