@@ -1259,7 +1259,7 @@ Item {
                                 spacing: 6
 
                                 delegate: Rectangle {
-                                    width: parent.width
+                                    width: ListView.view ? ListView.view.width : 0
                                     height: 38
                                     radius: Theme.radiusSmall
                                     color: Theme.raised
@@ -1357,7 +1357,7 @@ Item {
                                 spacing: 6
 
                                 delegate: Rectangle {
-                                    width: parent.width
+                                    width: ListView.view ? ListView.view.width : 0
                                     height: 44
                                     radius: Theme.radiusSmall
                                     color: Theme.raised
