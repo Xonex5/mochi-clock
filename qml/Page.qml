@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Shapes
 import qs.island
+import "Chrono.js" as Chrono
 
 // Dedicated Hub Page view for Clock, Stopwatch, and Timer
 Item {
@@ -16,7 +17,101 @@ Item {
     readonly property var laps: stopwatch.laps ?? []
     readonly property var history: stopwatch.history ?? []
     readonly property var worldClocks: clock.world_clocks ?? ({})
-    readonly property var availableCities: clock.available_cities ?? []
+    readonly property var selectedCities: clock.selected_cities ?? []
+    // The same 60 cities in every state: kept from the first one, so the
+    // picker's list isn't rebuilt when something else changes.
+    property var cityCatalog: []
+
+    // The plugin publishes moments, and only when something changes; this
+    // clock moves the times on.
+    property real now: Date.now()
+    readonly property var localNow: new Date(now)
+    onPayloadChanged: {
+        now = Date.now();
+        if (cityCatalog.length === 0 && (clock.available_cities ?? []).length > 0)
+            cityCatalog = clock.available_cities;
+    }
+
+    Timer {
+        interval: root.mode === "stopwatch" && root.stopwatch.running && !root.stopwatch.paused ? 100 : 250
+        repeat: true
+        running: root.visible
+        onTriggered: root.now = Date.now()
+    }
+
+    // Lists keep their rows, and so their scroll position, across states:
+    // see Chrono.syncRows.
+    ListModel { id: lapModel }
+    ListModel { id: historyModel }
+    ListModel { id: timerModel }
+    ListModel { id: cityModel }
+    ListModel { id: pickerModel }
+
+    function syncLaps() {
+        Chrono.syncRows(lapModel, root.laps.slice().reverse().map(lap => ({
+            "number": lap.index,
+            "split": lap.formatted_split ?? "",
+            "total": lap.formatted_total ?? ""
+        })), "number");
+    }
+    function syncHistory() {
+        Chrono.syncRows(historyModel, root.history.map(run => ({
+            "number": run.index,
+            "lapCount": run.lap_count ?? 0,
+            "stamp": run.timestamp ?? "",
+            "total": run.formatted_total ?? ""
+        })), "number");
+    }
+    function syncTimers() {
+        Chrono.syncRows(timerModel, root.activeTimers.map(timer => ({
+            "timerId": timer.id,
+            "label": timer.label ?? "",
+            "paused": timer.paused ?? false,
+            "totalMs": timer.total_ms ?? 0,
+            "leftMs": timer.left_ms ?? 0,
+            "targetMs": timer.target_ms ?? 0
+        })), "timerId");
+    }
+    function syncCities() {
+        Chrono.syncRows(cityModel, root.selectedCities.filter(id => root.worldClocks[id] !== undefined).map(id => ({
+            "cityId": id,
+            "city": root.worldClocks[id].city ?? id,
+            "country": root.worldClocks[id].country ?? "",
+            "utcOffset": root.worldClocks[id].utc_offset ?? 0,
+            "offsetLabel": root.worldClocks[id].offset ?? ""
+        })), "cityId");
+    }
+    function syncPicker() {
+        Chrono.syncRows(pickerModel, root.filteredCities.map(item => ({
+            "cityId": item.id,
+            "city": item.city ?? "",
+            "country": item.country ?? ""
+        })), "cityId");
+    }
+
+    onLapsChanged: syncLaps()
+    onHistoryChanged: syncHistory()
+    onActiveTimersChanged: syncTimers()
+    onWorldClocksChanged: syncCities()
+    onSelectedCitiesChanged: syncCities()
+    onFilteredCitiesChanged: syncPicker()
+    Component.onCompleted: {
+        syncLaps();
+        syncHistory();
+        syncTimers();
+        syncCities();
+        syncPicker();
+    }
+
+    // "Today", "Tomorrow" or "Yesterday" in a zone `offset` seconds from
+    // UTC, next to the day here.
+    function relativeDay(offset) {
+        const there = new Date(root.now + offset * 1000);
+        const here = root.localNow;
+        const thereDay = Date.UTC(there.getUTCFullYear(), there.getUTCMonth(), there.getUTCDate());
+        const hereDay = Date.UTC(here.getFullYear(), here.getMonth(), here.getDate());
+        return thereDay > hereDay ? "Tomorrow" : thereDay < hereDay ? "Yesterday" : "Today";
+    }
 
     readonly property bool showGlobalShortcuts: stopwatch.show_global_shortcuts ?? false
     readonly property string globalKeyPause: stopwatch.global_key_pause ?? "Super+K"
@@ -61,13 +156,10 @@ Item {
         return `${h12}:${mm}:${ss} ${ampm}`;
     }
 
-    function formatCityTime(h, m, fallback, is12h) {
-        if (h === undefined || m === undefined) return fallback ?? "00:00:00";
-        if (!is12h) return fallback ?? "00:00:00";
-        const h12 = (h % 12) === 0 ? 12 : (h % 12);
-        const mm = String(m).padStart(2, '0');
-        const ampm = h >= 12 ? "PM" : "AM";
-        return `${h12}:${mm} ${ampm}`;
+    // The time in a zone `offset` seconds from UTC.
+    function formatCityTime(offset, is12h) {
+        const there = new Date(root.now + offset * 1000);
+        return root.formatClockTime(there.getUTCHours(), there.getUTCMinutes(), there.getUTCSeconds(), is12h);
     }
 
     component DayNightIcon: Item {
@@ -106,21 +198,13 @@ Item {
         }
     }
 
-    // Selected cities for World Clock
-    property var selectedCities: root.clock.selected_cities ?? ["paris", "tokyo", "new_york"]
-    onClockChanged: {
-        if (root.clock?.selected_cities) {
-            selectedCities = root.clock.selected_cities;
-        }
-    }
-
     property bool isSearchingCity: false
     property string citySearchText: ""
 
     readonly property var filteredCities: {
         const query = root.citySearchText.trim().toLowerCase();
-        if (!query) return root.availableCities;
-        return root.availableCities.filter(item => {
+        if (!query) return root.cityCatalog;
+        return root.cityCatalog.filter(item => {
             const c = (item.city ?? "").toLowerCase();
             const co = (item.country ?? "").toLowerCase();
             return c.indexOf(query) !== -1 || co.indexOf(query) !== -1;
@@ -136,16 +220,8 @@ Item {
     focus: true
 
     function toggleCity(cityId) {
-        const idx = selectedCities.indexOf(cityId);
-        if (idx >= 0) {
-            Daemon.command("chrono", "clock_remove_city", [cityId]);
-            const next = selectedCities.slice();
-            next.splice(idx, 1);
-            selectedCities = next;
-        } else {
-            Daemon.command("chrono", "clock_add_city", [cityId]);
-            selectedCities = selectedCities.concat([cityId]);
-        }
+        const action = root.selectedCities.indexOf(cityId) >= 0 ? "clock_remove_city" : "clock_add_city";
+        Daemon.command("chrono", action, [cityId]);
     }
 
     function startTimerWithText(text) {
@@ -255,7 +331,7 @@ Item {
 
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
-                                text: root.formatClockTime(root.clock.hours, root.clock.minutes, root.clock.seconds, root.use12hFormat)
+                                text: root.formatClockTime(root.localNow.getHours(), root.localNow.getMinutes(), root.localNow.getSeconds(), root.use12hFormat)
                                 color: Theme.foreground
                                 font.pixelSize: root.use12hFormat ? Theme.textDisplay * 1.25 : Theme.textDisplay * 1.45
                                 font.family: Theme.displayFamily
@@ -265,7 +341,7 @@ Item {
 
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
-                                text: root.clock.date ?? ""
+                                text: root.localNow.toLocaleDateString(Qt.locale("en_US"), "dddd, MMMM d, yyyy")
                                 color: Theme.muted
                                 font.pixelSize: Theme.textSubtitle
                                 font.family: Theme.fontFamily
@@ -447,7 +523,7 @@ Item {
                                 anchors.fill: parent
 
                                 Text {
-                                    visible: root.filteredCities.length === 0
+                                    visible: pickerModel.count === 0
                                     anchors.centerIn: parent
                                     text: "No matching country or city found"
                                     color: Theme.muted
@@ -456,15 +532,15 @@ Item {
                                 }
 
                                 ListView {
-                                    visible: root.filteredCities.length > 0
+                                    visible: pickerModel.count > 0
                                     anchors.fill: parent
                                     clip: true
                                     spacing: 6
-                                    model: root.filteredCities
+                                    model: pickerModel
 
                                     delegate: Rectangle {
                                         id: pickerItemCard
-                                        readonly property bool isAdded: root.selectedCities.indexOf(modelData.id) >= 0
+                                        readonly property bool isAdded: root.selectedCities.indexOf(model.cityId) >= 0
 
                                         width: parent.width
                                         height: 44
@@ -482,7 +558,7 @@ Item {
                                                 spacing: 2
 
                                                 Text {
-                                                    text: modelData.city
+                                                    text: model.city
                                                     color: Theme.foreground
                                                     font.pixelSize: Theme.textBody
                                                     font.family: Theme.fontFamily
@@ -490,7 +566,7 @@ Item {
                                                 }
 
                                                 Text {
-                                                    text: modelData.country
+                                                    text: model.country
                                                     color: Theme.muted
                                                     font.pixelSize: Theme.textCaption
                                                     font.family: Theme.fontFamily
@@ -503,7 +579,7 @@ Item {
                                                 text: pickerItemCard.isAdded ? "Added" : "Add"
                                                 icon: pickerItemCard.isAdded ? "check" : "plus"
                                                 tone: pickerItemCard.isAdded ? "ghost" : "accent"
-                                                onClicked: root.toggleCity(modelData.id)
+                                                onClicked: root.toggleCity(model.cityId)
                                             }
                                         }
                                     }
@@ -565,12 +641,11 @@ Item {
                                     anchors.fill: parent
                                     clip: true
                                     spacing: 6
-                                    model: root.selectedCities
+                                    model: cityModel
 
                                     delegate: Rectangle {
                                         id: cityClockCard
-                                        readonly property var cityData: root.worldClocks[modelData] ?? ({})
-                                        readonly property int cityHours: cityClockCard.cityData.hours ?? 12
+                                        readonly property int cityHours: new Date(root.now + model.utcOffset * 1000).getUTCHours()
                                         readonly property bool isDay: cityHours >= 6 && cityHours < 20
 
                                         width: parent.width
@@ -589,7 +664,7 @@ Item {
                                                 spacing: 2
 
                                                 Text {
-                                                    text: cityClockCard.cityData.city ?? modelData
+                                                    text: model.city
                                                     color: Theme.foreground
                                                     font.pixelSize: Theme.textBody
                                                     font.family: Theme.fontFamily
@@ -597,7 +672,7 @@ Item {
                                                 }
 
                                                 Text {
-                                                    text: `${cityClockCard.cityData.country ?? ""} · ${cityClockCard.cityData.relative_day ?? "Today"}, ${cityClockCard.cityData.offset ?? ""}`
+                                                    text: `${model.country} · ${root.relativeDay(model.utcOffset)}, ${model.offsetLabel}`
                                                     color: Theme.muted
                                                     font.pixelSize: Theme.textCaption
                                                     font.family: Theme.fontFamily
@@ -617,7 +692,7 @@ Item {
 
                                                 Text {
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    text: root.formatCityTime(cityClockCard.cityData.hours, cityClockCard.cityData.minutes, cityClockCard.cityData.time, root.use12hFormat)
+                                                    text: root.formatCityTime(model.utcOffset, root.use12hFormat)
                                                     color: Theme.accent
                                                     font.pixelSize: root.use12hFormat ? Theme.textHeadline * 0.9 : Theme.textHeadline
                                                     font.family: Theme.displayFamily
@@ -629,7 +704,7 @@ Item {
                                                     anchors.verticalCenter: parent.verticalCenter
                                                     icon: "close"
                                                     tone: "ghost"
-                                                    onClicked: root.toggleCity(modelData)
+                                                    onClicked: root.toggleCity(model.cityId)
                                                 }
                                             }
                                         }
@@ -700,7 +775,7 @@ Item {
                     // Huge Digital Time
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: root.stopwatch.formatted ?? "00:00.0"
+                        text: Chrono.formatTenths(Chrono.stopwatchElapsed(root.stopwatch, root.now))
                         color: Theme.foreground
                         font.pixelSize: Theme.textDisplay * 1.45
                         font.family: Theme.displayFamily
@@ -1128,7 +1203,7 @@ Item {
                                 visible: root.laps.length > 0
                                 anchors.fill: parent
                                 clip: true
-                                model: root.laps.slice().reverse()
+                                model: lapModel
                                 spacing: 6
 
                                 delegate: Rectangle {
@@ -1145,7 +1220,7 @@ Item {
                                         Text {
                                             anchors.left: parent.left
                                             anchors.verticalCenter: parent.verticalCenter
-                                            text: `Lap ${modelData.index}`
+                                            text: `Lap ${model.number}`
                                             color: Theme.foreground
                                             font.pixelSize: Theme.textBody
                                             font.family: Theme.fontFamily
@@ -1159,7 +1234,7 @@ Item {
 
                                             Text {
                                                 anchors.verticalCenter: parent.verticalCenter
-                                                text: `+${modelData.formatted_split}`
+                                                text: `+${model.split}`
                                                 color: Theme.accent
                                                 font.pixelSize: Theme.textCaption
                                                 font.family: Theme.fontFamily
@@ -1168,7 +1243,7 @@ Item {
 
                                             Text {
                                                 anchors.verticalCenter: parent.verticalCenter
-                                                text: modelData.formatted_total
+                                                text: model.total
                                                 color: Theme.foreground
                                                 font.pixelSize: Theme.textHeadline
                                                 font.family: Theme.displayFamily
@@ -1226,7 +1301,7 @@ Item {
                                 visible: root.history.length > 0
                                 anchors.fill: parent
                                 clip: true
-                                model: root.history
+                                model: historyModel
                                 spacing: 6
 
                                 delegate: Rectangle {
@@ -1246,7 +1321,7 @@ Item {
                                             spacing: 2
 
                                             Text {
-                                                text: `Run #${modelData.index} · ${modelData.lap_count} laps`
+                                                text: `Run #${model.number} · ${model.lapCount} laps`
                                                 color: Theme.foreground
                                                 font.pixelSize: Theme.textBody
                                                 font.family: Theme.fontFamily
@@ -1254,7 +1329,7 @@ Item {
                                             }
 
                                             Text {
-                                                text: modelData.timestamp
+                                                text: model.stamp
                                                 color: Theme.muted
                                                 font.pixelSize: Theme.textCaption
                                                 font.family: Theme.fontFamily
@@ -1264,7 +1339,7 @@ Item {
                                         Text {
                                             anchors.right: parent.right
                                             anchors.verticalCenter: parent.verticalCenter
-                                            text: modelData.formatted_total
+                                            text: model.total
                                             color: Theme.accent
                                             font.pixelSize: Theme.textHeadline
                                             font.family: Theme.displayFamily
@@ -1574,10 +1649,12 @@ Item {
                             height: parent.height - 42
                             clip: true
                             spacing: 6
-                            model: root.activeTimers
+                            model: timerModel
 
                             delegate: Rectangle {
                                 id: timerCard
+
+                                readonly property real remaining: model.paused ? model.leftMs : Math.max(0, model.targetMs - root.now)
 
                                 width: parent.width
                                 height: 52
@@ -1593,8 +1670,8 @@ Item {
                                     width: 30
                                     height: 30
                                     line: 3
-                                    color: modelData.paused ? Theme.muted : Theme.accent
-                                    progress: modelData.progress ?? 0
+                                    color: model.paused ? Theme.muted : Theme.accent
+                                    progress: Math.max(0, Math.min(1, timerCard.remaining / Math.max(1, model.totalMs)))
                                 }
 
                                 // Right: Action Buttons Row
@@ -1608,19 +1685,19 @@ Item {
                                     Button {
                                         text: "+1m"
                                         tone: "ghost"
-                                        onClicked: Daemon.command("chrono", "timer_add", ["1m", modelData.id])
+                                        onClicked: Daemon.command("chrono", "timer_add", ["1m", model.timerId])
                                     }
 
                                     Button {
-                                        icon: modelData.paused ? "play" : "pause"
-                                        tone: modelData.paused ? "accent" : "neutral"
-                                        onClicked: Daemon.command("chrono", "timer_pause", [modelData.id])
+                                        icon: model.paused ? "play" : "pause"
+                                        tone: model.paused ? "accent" : "neutral"
+                                        onClicked: Daemon.command("chrono", "timer_pause", [model.timerId])
                                     }
 
                                     Button {
                                         icon: "close"
                                         tone: "ghost"
-                                        onClicked: Daemon.command("chrono", "timer_stop", [modelData.id])
+                                        onClicked: Daemon.command("chrono", "timer_stop", [model.timerId])
                                     }
                                 }
 
@@ -1636,7 +1713,7 @@ Item {
 
                                     Text {
                                         width: parent.width
-                                        text: modelData.label && modelData.label !== "" ? modelData.label : "Timer"
+                                        text: model.label !== "" ? model.label : "Timer"
                                         color: Theme.foreground
                                         font.pixelSize: Theme.textBody
                                         font.family: Theme.fontFamily
@@ -1648,8 +1725,8 @@ Item {
                                         spacing: 6
 
                                         Text {
-                                            text: modelData.formatted ?? "00:00"
-                                            color: modelData.paused ? Theme.muted : Theme.accent
+                                            text: Chrono.formatTimer(timerCard.remaining)
+                                            color: model.paused ? Theme.muted : Theme.accent
                                             font.pixelSize: Theme.textCaption
                                             font.family: Theme.displayFamily
                                             font.weight: Font.Bold
@@ -1657,7 +1734,7 @@ Item {
                                         }
 
                                         Text {
-                                            visible: modelData.paused
+                                            visible: model.paused
                                             text: "PAUSED"
                                             color: Theme.muted
                                             font.pixelSize: Theme.textCaption * 0.8

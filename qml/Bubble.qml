@@ -1,5 +1,6 @@
 import QtQuick
 import qs.island
+import "Chrono.js" as Chrono
 
 // Island bubble for active countdown timer or stopwatch
 Item {
@@ -9,6 +10,17 @@ Item {
     readonly property bool isTimer: payload.kind === "timer"
     readonly property bool paused: payload.paused ?? false
     readonly property color tint: paused ? Theme.muted : Theme.accent
+
+    // The plugin sends moments; this clock counts from them.
+    property real now: Date.now()
+    onPayloadChanged: now = Date.now()
+
+    Timer {
+        interval: root.isTimer ? 250 : 100
+        repeat: true
+        running: !root.paused && root.visible
+        onTriggered: root.now = Date.now()
+    }
 
     implicitWidth: row.implicitWidth + 12
     implicitHeight: 26
@@ -27,7 +39,7 @@ Item {
             height: 15
             line: 2
             color: root.tint
-            progress: root.payload.progress ?? 0
+            progress: Chrono.timerProgress(root.payload, root.now)
         }
 
         // Icon for stopwatch
@@ -42,7 +54,7 @@ Item {
         // Time text
         Text {
             anchors.verticalCenter: parent.verticalCenter
-            text: root.payload.text ?? "00:00"
+            text: root.isTimer ? Chrono.formatTimer(Chrono.timerLeft(root.payload, root.now)) : Chrono.formatTenths(Chrono.stopwatchElapsed(root.payload, root.now))
             color: root.tint
             font.pixelSize: Theme.textCaption
             font.family: Theme.fontFamily

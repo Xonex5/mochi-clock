@@ -1,5 +1,6 @@
 import QtQuick
 import qs.island
+import "Chrono.js" as Chrono
 
 // Expanded view for the Dynamic Island (Timer, Stopwatch, or Alert)
 Item {
@@ -7,12 +8,24 @@ Item {
 
     property var payload: ({})
     readonly property string kind: payload?.kind ?? "timer"
-    readonly property string text: payload?.text ?? ""
     readonly property string label: payload?.label ?? ""
     readonly property string title: payload?.title ?? ""
     readonly property string duration: payload?.duration ?? ""
     readonly property bool paused: payload?.paused ?? false
-    readonly property real progress: payload?.progress ?? 0
+    // A finished timer's alert has a title; a live timer or stopwatch
+    // sends moments, which this clock counts from.
+    readonly property bool live: title === ""
+    property real now: Date.now()
+    onPayloadChanged: now = Date.now()
+    readonly property real progress: Chrono.timerProgress(payload, now)
+    readonly property string text: kind === "timer" ? Chrono.formatTimer(Chrono.timerLeft(payload, now)) : Chrono.formatTenths(Chrono.stopwatchElapsed(payload, now))
+
+    Timer {
+        interval: root.kind === "timer" ? 250 : 100
+        repeat: true
+        running: root.live && !root.paused && root.visible
+        onTriggered: root.now = Date.now()
+    }
 
     implicitWidth: 320
     implicitHeight: mainColumn.implicitHeight + Theme.padding * 2

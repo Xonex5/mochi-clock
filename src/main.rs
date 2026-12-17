@@ -25,6 +25,20 @@ fn deadline(from: Instant, duration: Duration) -> Instant {
     from.checked_add(duration.min(MAX_DURATION)).unwrap_or(from)
 }
 
+/// Milliseconds since the Unix epoch, `ahead` from now. Views count from
+/// these with their own clock, so the plugin publishes only when
+/// something changes, not every tenth of a second.
+fn epoch_ms(ahead: Duration) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from((now + ahead).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How often world clocks read their zones' offsets again, for daylight
+/// saving. Views move the time on themselves in between.
+const ZONE_REFRESH: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
@@ -88,6 +102,8 @@ struct Stopwatch {
     running: bool,
     paused: bool,
     start_instant: Option<Instant>,
+    /// When it last started or resumed, for views: see [`epoch_ms`].
+    since_ms: Option<u64>,
     accumulated: Duration,
     last_lap_total: Duration,
     laps: Vec<Lap>,
@@ -102,6 +118,7 @@ impl Stopwatch {
             running: false,
             paused: false,
             start_instant: None,
+            since_ms: None,
             accumulated: Duration::ZERO,
             last_lap_total: Duration::ZERO,
             laps: Vec::new(),
@@ -118,6 +135,11 @@ impl Stopwatch {
         }
     }
 
+    fn run_from_now(&mut self) {
+        self.start_instant = Some(Instant::now());
+        self.since_ms = Some(epoch_ms(Duration::ZERO));
+    }
+
     fn start(&mut self) {
         if !self.running {
             self.running = true;
@@ -125,10 +147,10 @@ impl Stopwatch {
             self.accumulated = Duration::ZERO;
             self.last_lap_total = Duration::ZERO;
             self.laps.clear();
-            self.start_instant = Some(Instant::now());
+            self.run_from_now();
         } else if self.paused {
             self.paused = false;
-            self.start_instant = Some(Instant::now());
+            self.run_from_now();
         }
     }
 
@@ -137,6 +159,7 @@ impl Stopwatch {
             if let Some(i) = self.start_instant.take() {
                 self.accumulated += i.elapsed();
             }
+            self.since_ms = None;
             self.paused = true;
         }
     }
@@ -144,7 +167,7 @@ impl Stopwatch {
     fn resume(&mut self) {
         if self.running && self.paused {
             self.paused = false;
-            self.start_instant = Some(Instant::now());
+            self.run_from_now();
         }
     }
 
@@ -179,6 +202,7 @@ impl Stopwatch {
         self.running = false;
         self.paused = false;
         self.start_instant = None;
+        self.since_ms = None;
         self.accumulated = Duration::ZERO;
         self.last_lap_total = Duration::ZERO;
         self.laps.clear();
@@ -201,61 +225,86 @@ impl Stopwatch {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
+enum Countdown {
+    /// Counting down to `target`; views count to `target_ms`, the same
+    /// moment on the wall clock.
+    Running {
+        target: Instant,
+        target_ms: u64,
+    },
+    Paused {
+        left: Duration,
+    },
+}
+
+impl Countdown {
+    fn running(left: Duration) -> Self {
+        Self::Running {
+            target: deadline(Instant::now(), left),
+            target_ms: epoch_ms(left.min(MAX_DURATION)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ActiveTimer {
     id: String,
     label: String,
-    total_secs: u64,
-    left_secs: u64,
-    running: bool,
-    paused: bool,
-    formatted: String,
-    progress: f64,
-    #[serde(skip)]
-    target_instant: Option<Instant>,
+    total: Duration,
+    countdown: Countdown,
 }
 
 impl ActiveTimer {
     fn new(id: String, label: String, duration: Duration) -> Self {
-        let total_secs = duration.as_secs().max(1);
+        let total = duration.min(MAX_DURATION);
         Self {
             id,
             label,
-            total_secs,
-            left_secs: total_secs,
-            running: true,
-            paused: false,
-            formatted: format_timer(duration),
-            progress: 1.0,
-            target_instant: Some(deadline(Instant::now(), duration)),
+            total,
+            countdown: Countdown::running(total),
         }
     }
 
+    fn paused(&self) -> bool {
+        matches!(self.countdown, Countdown::Paused { .. })
+    }
+
+    fn left(&self, now: Instant) -> Duration {
+        match self.countdown {
+            Countdown::Running { target, .. } => target.saturating_duration_since(now),
+            Countdown::Paused { left } => left,
+        }
+    }
+
+    /// When it ends, while it runs.
+    fn target(&self) -> Option<Instant> {
+        match self.countdown {
+            Countdown::Running { target, .. } => Some(target),
+            Countdown::Paused { .. } => None,
+        }
+    }
+
+    fn finished(&self, now: Instant) -> bool {
+        self.target().is_some_and(|target| now >= target)
+    }
+
     fn pause(&mut self) {
-        if self.running && !self.paused {
-            if let Some(target) = self.target_instant.take() {
-                self.left_secs = target
-                    .saturating_duration_since(Instant::now())
-                    .as_secs_f64()
-                    .ceil() as u64;
-            }
-            self.paused = true;
-            self.formatted = format_timer(Duration::from_secs(self.left_secs));
+        if let Countdown::Running { target, .. } = self.countdown {
+            self.countdown = Countdown::Paused {
+                left: target.saturating_duration_since(Instant::now()),
+            };
         }
     }
 
     fn resume(&mut self) {
-        if self.running && self.paused {
-            self.paused = false;
-            self.target_instant = Some(deadline(
-                Instant::now(),
-                Duration::from_secs(self.left_secs),
-            ));
+        if let Countdown::Paused { left } = self.countdown {
+            self.countdown = Countdown::running(left);
         }
     }
 
     fn toggle_pause(&mut self) {
-        if self.paused {
+        if self.paused() {
             self.resume();
         } else {
             self.pause();
@@ -263,49 +312,34 @@ impl ActiveTimer {
     }
 
     fn add(&mut self, extra: Duration) {
-        let max = MAX_DURATION.as_secs();
-        let now = Instant::now();
-        let left_now = match self.target_instant {
-            Some(target) if !self.paused => {
-                target.saturating_duration_since(now).as_secs_f64().ceil() as u64
-            }
-            _ => self.left_secs,
-        };
         // Held to the longest timer: what's left never goes past it.
-        let extra_secs = extra.as_secs().min(max.saturating_sub(left_now));
-        self.total_secs = self.total_secs.saturating_add(extra_secs);
-        self.left_secs = left_now + extra_secs;
-        if !self.paused {
-            self.target_instant = Some(match self.target_instant {
-                Some(target) => deadline(target, Duration::from_secs(extra_secs)),
-                None => deadline(now, Duration::from_secs(self.left_secs)),
-            });
-        }
-        self.formatted = format_timer(Duration::from_secs(self.left_secs));
-        let total = self.total_secs.max(1) as f64;
-        self.progress = (self.left_secs as f64 / total).clamp(0.0, 1.0);
+        let extra = extra.min(MAX_DURATION.saturating_sub(self.left(Instant::now())));
+        self.total = self.total.saturating_add(extra);
+        self.countdown = match self.countdown {
+            Countdown::Running { target, target_ms } => Countdown::Running {
+                target: deadline(target, extra),
+                target_ms: target_ms
+                    .saturating_add(u64::try_from(extra.as_millis()).unwrap_or(u64::MAX)),
+            },
+            Countdown::Paused { left } => Countdown::Paused { left: left + extra },
+        };
     }
 
-    fn tick(&mut self, now: Instant) -> bool {
-        if self.running && !self.paused {
-            if let Some(target) = self.target_instant {
-                if now >= target {
-                    self.running = false;
-                    self.left_secs = 0;
-                    self.target_instant = None;
-                    self.formatted = "00:00".to_string();
-                    self.progress = 0.0;
-                    return true;
-                } else {
-                    let remaining = target.duration_since(now);
-                    self.left_secs = remaining.as_secs_f64().ceil() as u64;
-                    self.formatted = format_timer(remaining);
-                    let total = self.total_secs.max(1) as f64;
-                    self.progress = (self.left_secs as f64 / total).clamp(0.0, 1.0);
-                }
-            }
-        }
-        false
+    /// What views read: `target_ms` while it runs, `left_ms` while paused,
+    /// so it stays the same until something changes.
+    fn state(&self) -> Value {
+        let (left_ms, target_ms) = match self.countdown {
+            Countdown::Running { target_ms, .. } => (0, target_ms),
+            Countdown::Paused { left } => (left.as_millis() as u64, 0),
+        };
+        json!({
+            "id": self.id,
+            "label": self.label,
+            "paused": self.paused(),
+            "total_ms": self.total.as_millis() as u64,
+            "left_ms": left_ms,
+            "target_ms": target_ms,
+        })
     }
 }
 
@@ -321,6 +355,11 @@ struct ChronoPlugin {
     selected_cities: Vec<String>,
     /// The timer last acted on: see [`ChronoPlugin::primary_timer`].
     focused_timer: Option<String>,
+    /// What views last got: the same state isn't sent again.
+    last_state: Option<Value>,
+    last_bubble: Option<Value>,
+    /// When world clocks read their zones' offsets again.
+    refresh_at: Instant,
 }
 
 impl ChronoPlugin {
@@ -345,12 +384,27 @@ impl ChronoPlugin {
     /// else the running one that ends first, else the paused one with the
     /// least left. Pausing it keeps it here, so Resume finds it again.
     fn primary_timer(&self) -> Option<&ActiveTimer> {
-        let active = || self.timers.iter().filter(|t| t.running || t.paused);
+        let now = Instant::now();
         self.focused_timer
             .as_deref()
-            .and_then(|id| active().find(|t| t.id == id))
-            .or_else(|| active().filter(|t| !t.paused).min_by_key(|t| t.left_secs))
-            .or_else(|| active().min_by_key(|t| t.left_secs))
+            .and_then(|id| self.timers.iter().find(|t| t.id == id))
+            .or_else(|| {
+                self.timers
+                    .iter()
+                    .filter(|t| !t.paused())
+                    .min_by_key(|t| t.left(now))
+            })
+            .or_else(|| self.timers.iter().min_by_key(|t| t.left(now)))
+    }
+
+    /// The next time the loop has work without an event: a timer ending,
+    /// or world clocks reading their zones again. Both are fixed moments,
+    /// so events in between don't push them back.
+    fn next_wake(&self) -> Instant {
+        self.timers
+            .iter()
+            .filter_map(ActiveTimer::target)
+            .fold(self.refresh_at, Instant::min)
     }
 }
 
@@ -372,15 +426,15 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
         active_bubble: None,
         selected_cities: vec!["paris".into(), "tokyo".into(), "new_york".into()],
         focused_timer: None,
+        last_state: None,
+        last_bubble: None,
+        refresh_at: Instant::now() + ZONE_REFRESH,
     };
 
     plugin.publish(&ctx);
 
-    // An absolute deadline: events in between, like the media module's
-    // state, don't push the next tick back the way a fresh sleep each
-    // turn did.
-    let mut next_tick = Instant::now();
     loop {
+        let wake = plugin.next_wake();
         tokio::select! {
             event = ctx.next_event() => match event {
                 None => return Ok(()),
@@ -391,30 +445,12 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
                 }
                 Some(_) => {}
             },
-            _ = tokio::time::sleep_until(next_tick) => {
-                plugin.tick(&ctx);
-                next_tick = next_deadline(next_tick, plugin.tick_period(), Instant::now());
-            }
+            _ = tokio::time::sleep_until(wake) => plugin.tick(&ctx),
         }
     }
-}
-
-/// The tick after `last`, one `period` on; when ticks fell behind, one
-/// `period` from `now` instead of a burst to catch up.
-fn next_deadline(last: Instant, period: Duration, now: Instant) -> Instant {
-    let next = last + period;
-    if next < now { now + period } else { next }
 }
 
 impl ChronoPlugin {
-    fn tick_period(&self) -> Duration {
-        if self.stopwatch.running && !self.stopwatch.paused {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_millis(500)
-        }
-    }
-
     fn handle_command(&mut self, ctx: &ModuleCtx, command: ModuleCommand) {
         let action = command.action.clone();
         match action.as_str() {
@@ -446,8 +482,9 @@ impl ChronoPlugin {
                             } else {
                                 t.label.clone()
                             };
-                            let state = if t.paused { "paused" } else { "running" };
-                            format!("{label}: {} left ({state})", t.formatted)
+                            let state = if t.paused() { "paused" } else { "running" };
+                            let left = format_timer(t.left(Instant::now()));
+                            format!("{label}: {left} left ({state})")
                         })
                         .collect();
                     details.join("; ")
@@ -821,194 +858,162 @@ impl ChronoPlugin {
 
     fn tick(&mut self, ctx: &ModuleCtx) {
         let now = Instant::now();
-        let mut finished = Vec::new();
+        let (finished, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers)
+            .into_iter()
+            .partition(|timer| timer.finished(now));
+        self.timers = left;
 
-        for (idx, timer) in self.timers.iter_mut().enumerate() {
-            if timer.tick(now) {
-                finished.push((idx, timer.label.clone(), timer.total_secs));
-            }
+        for timer in &finished {
+            self.announce_finished(ctx, timer);
         }
-
         if !finished.is_empty() {
-            for (_, label, total_secs) in &finished {
-                let total_mins = total_secs / 60;
-                let rem_secs = total_secs % 60;
-                let dur_text = if total_mins > 0 && rem_secs > 0 {
-                    format!("{total_mins} min {rem_secs} s")
-                } else if total_mins > 0 {
-                    format!("{total_mins} min")
-                } else {
-                    format!("{total_secs} sec")
-                };
-                let dur_arg = if total_mins > 0 && rem_secs > 0 {
-                    format!("{total_mins}m {rem_secs}s")
-                } else if total_mins > 0 {
-                    format!("{total_mins}m")
-                } else {
-                    format!("{total_secs}s")
-                };
-                let title = if label.is_empty() {
-                    "Timer finished!".to_string()
-                } else {
-                    format!("Timer '{label}' finished!")
-                };
-
-                ctx.present(
-                    ActivitySpec::new("Done")
-                        .expanded("Expanded")
-                        .priority(Priority::HIGH)
-                        .timeout(Duration::from_secs(8))
-                        .payload(json!({
-                            "title": title,
-                            "duration": dur_text,
-                            "duration_arg": dur_arg,
-                            "label": label,
-                        })),
-                );
-
-                if self.settings.sound {
-                    play_alarm(self.settings.sound_file.as_deref(), self.alarm_volume);
-                }
-
-                if self.settings.pause_media && self.media_playing {
-                    let call = ctx.call("media", "pause", &[]);
-                    tokio::spawn(async move {
-                        let _ = call.await;
-                    });
-                }
-            }
-
-            for (idx, _, _) in finished.iter().rev() {
-                self.timers.remove(*idx);
-            }
-
-            self.sync_bubble(ctx);
-        } else if !self.timers.is_empty() || self.stopwatch.running {
             self.sync_bubble(ctx);
         }
-
+        if now >= self.refresh_at {
+            self.refresh_at = now + ZONE_REFRESH;
+        }
         self.publish(ctx);
     }
 
-    fn sync_bubble(&mut self, ctx: &ModuleCtx) {
-        let primary = self.primary_timer();
-        let show_timer = self.settings.timer_bubble && primary.is_some();
-        let show_stopwatch =
-            self.settings.stopwatch_bubble && (self.stopwatch.running || self.stopwatch.paused);
+    fn announce_finished(&self, ctx: &ModuleCtx, timer: &ActiveTimer) {
+        let label = &timer.label;
+        let total_secs = timer.total.as_secs_f64().round() as u64;
+        let total_mins = total_secs / 60;
+        let rem_secs = total_secs % 60;
+        let dur_text = if total_mins > 0 && rem_secs > 0 {
+            format!("{total_mins} min {rem_secs} s")
+        } else if total_mins > 0 {
+            format!("{total_mins} min")
+        } else {
+            format!("{total_secs} sec")
+        };
+        let dur_arg = if total_mins > 0 && rem_secs > 0 {
+            format!("{total_mins}m {rem_secs}s")
+        } else if total_mins > 0 {
+            format!("{total_mins}m")
+        } else {
+            format!("{total_secs}s")
+        };
+        let title = if label.is_empty() {
+            "Timer finished!".to_string()
+        } else {
+            format!("Timer '{label}' finished!")
+        };
 
-        if show_timer {
-            let t = primary.unwrap();
-            let payload = json!({
-                "kind": "timer",
-                "id": t.id,
-                "text": t.formatted,
-                "label": t.label,
-                "paused": t.paused,
-                "progress": t.progress,
-                "count": self.timers.len(),
+        ctx.present(
+            ActivitySpec::new("Done")
+                .expanded("Expanded")
+                .priority(Priority::HIGH)
+                .timeout(Duration::from_secs(8))
+                .payload(json!({
+                    "title": title,
+                    "duration": dur_text,
+                    "duration_arg": dur_arg,
+                    "label": label,
+                })),
+        );
+
+        if self.settings.sound {
+            play_alarm(self.settings.sound_file.as_deref(), self.alarm_volume);
+        }
+
+        if self.settings.pause_media && self.media_playing {
+            let call = ctx.call("media", "pause", &[]);
+            tokio::spawn(async move {
+                let _ = call.await;
             });
-            if let Some(id) = self.active_bubble {
-                ctx.update_bubble(id, payload);
-            } else {
-                let id = ctx.show_bubble(
-                    BubbleSpec::new("Bubble")
-                        .wide("Expanded")
-                        .key("chrono")
-                        .area(self.settings.area)
-                        .priority(Priority::LOW)
-                        .payload(payload)
-                        .news(),
-                );
-                self.active_bubble = Some(id);
-            }
-        } else if show_stopwatch {
-            let elapsed = self.stopwatch.elapsed();
-            let payload = json!({
-                "kind": "stopwatch",
-                "text": format_tenths(elapsed),
-                "paused": self.stopwatch.paused,
-                "laps": self.stopwatch.laps.len(),
-            });
-            if let Some(id) = self.active_bubble {
-                ctx.update_bubble(id, payload);
-            } else {
-                let id = ctx.show_bubble(
-                    BubbleSpec::new("Bubble")
-                        .wide("Expanded")
-                        .key("chrono")
-                        .area(self.settings.area)
-                        .priority(Priority::LOW)
-                        .payload(payload)
-                        .news(),
-                );
-                self.active_bubble = Some(id);
-            }
-        } else if let Some(id) = self.active_bubble.take() {
-            ctx.hide_bubble(id);
         }
     }
 
-    fn publish(&self, ctx: &ModuleCtx) {
-        let here = Zoned::now();
-        let (h, m, s) = (
-            u32::from(here.hour().unsigned_abs()),
-            u32::from(here.minute().unsigned_abs()),
-            u32::from(here.second().unsigned_abs()),
-        );
-        let sw_elapsed = self.stopwatch.elapsed();
-        let world_clocks_map =
-            world_clocks(&self.selected_cities, &self.settings.clock_format, &here);
+    /// The payload the bubble shows: the active timer, or the stopwatch
+    /// while it runs or is paused, or `None` for no bubble.
+    fn bubble_payload(&self) -> Option<Value> {
+        if self.settings.timer_bubble
+            && let Some(timer) = self.primary_timer()
+        {
+            let mut payload = timer.state();
+            payload["kind"] = json!("timer");
+            payload["count"] = json!(self.timers.len());
+            return Some(payload);
+        }
+        if self.settings.stopwatch_bubble && self.stopwatch.running {
+            return Some(json!({
+                "kind": "stopwatch",
+                "paused": self.stopwatch.paused,
+                "since_ms": self.stopwatch.since_ms,
+                "banked_ms": self.stopwatch.accumulated.as_millis() as u64,
+                "laps": self.stopwatch.laps.len(),
+            }));
+        }
+        None
+    }
 
-        let primary = self.primary_timer();
-        let timer_state = if let Some(p) = primary {
-            json!({
-                "id": p.id,
-                "running": true,
-                "paused": p.paused,
-                "left_secs": p.left_secs,
-                "total_secs": p.total_secs,
-                "formatted": p.formatted,
-                "label": p.label,
-                "progress": p.progress,
-                "count": self.timers.len(),
-                "active_timers": self.timers,
-                "default_minutes": self.settings.default_timer_minutes,
-                "volume": self.alarm_volume,
-            })
-        } else {
-            json!({
-                "running": false,
-                "paused": false,
-                "left_secs": self.settings.default_timer_minutes * 60,
-                "total_secs": self.settings.default_timer_minutes * 60,
-                "formatted": format!("{}:00", self.settings.default_timer_minutes),
-                "label": "",
-                "progress": 1.0,
-                "count": 0,
-                "active_timers": [],
-                "default_minutes": self.settings.default_timer_minutes,
-                "volume": self.alarm_volume,
-            })
+    fn sync_bubble(&mut self, ctx: &ModuleCtx) {
+        let Some(payload) = self.bubble_payload() else {
+            if let Some(id) = self.active_bubble.take() {
+                ctx.hide_bubble(id);
+            }
+            self.last_bubble = None;
+            return;
         };
+        if let Some(id) = self.active_bubble {
+            if self.last_bubble.as_ref() != Some(&payload) {
+                ctx.update_bubble(id, payload.clone());
+            }
+        } else {
+            let id = ctx.show_bubble(
+                BubbleSpec::new("Bubble")
+                    .wide("Expanded")
+                    .key("chrono")
+                    .area(self.settings.area)
+                    .priority(Priority::LOW)
+                    .payload(payload.clone())
+                    .news(),
+            );
+            self.active_bubble = Some(id);
+        }
+        self.last_bubble = Some(payload);
+    }
 
-        let state = json!({
+    /// Publishes the state, unless views already have the same. It holds
+    /// moments, not running counts, so it changes only when something
+    /// happens.
+    fn publish(&mut self, ctx: &ModuleCtx) {
+        let state = self.state();
+        if self.last_state.as_ref() == Some(&state) {
+            return;
+        }
+        ctx.publish_state(state.clone());
+        self.last_state = Some(state);
+    }
+
+    fn state(&self) -> Value {
+        let timers: Vec<Value> = self.timers.iter().map(ActiveTimer::state).collect();
+        let mut timer_state = match self.primary_timer() {
+            Some(primary) => {
+                let mut state = primary.state();
+                state["running"] = json!(true);
+                state
+            }
+            None => json!({ "running": false, "paused": false, "label": "" }),
+        };
+        timer_state["count"] = json!(self.timers.len());
+        timer_state["active_timers"] = json!(timers);
+        timer_state["default_minutes"] = json!(self.settings.default_timer_minutes);
+        timer_state["volume"] = json!(self.alarm_volume);
+
+        json!({
             "mode": self.mode,
             "clock": {
-                "time": strftime(&self.settings.clock_format, &here),
-                "date": strftime(DATE_FORMAT, &here),
-                "hours": h,
-                "minutes": m,
-                "seconds": s,
-                "day_progress": ((h * 3600 + m * 60 + s) as f64) / 86400.0,
-                "world_clocks": json!(world_clocks_map),
+                "world_clocks": world_clocks(&self.selected_cities, &Zoned::now()),
                 "available_cities": city_catalog(),
                 "selected_cities": self.selected_cities,
             },
             "stopwatch": {
                 "running": self.stopwatch.running,
                 "paused": self.stopwatch.paused,
-                "elapsed_ms": sw_elapsed.as_millis() as u64,
-                "formatted": format_tenths(sw_elapsed),
+                "since_ms": self.stopwatch.since_ms,
+                "banked_ms": self.stopwatch.accumulated.as_millis() as u64,
                 "laps": self.stopwatch.laps,
                 "lap_count": self.stopwatch.laps.len(),
                 "last_lap": self.stopwatch.laps.last(),
@@ -1019,8 +1024,7 @@ impl ChronoPlugin {
                 "global_key_reset": self.settings.global_key_reset.as_deref().unwrap_or("Super+Ctrl+R"),
             },
             "timer": timer_state,
-        });
-        ctx.publish_state(state);
+        })
     }
 }
 
@@ -1134,25 +1138,18 @@ fn city_catalog() -> &'static Value {
     &CATALOG
 }
 
-/// The time in each of the `selected` cities, by id, next to `here`. Reads
-/// the zones with jiff, which caches them: nothing touches `TZ`. A city
-/// whose zone the system lacks is left out.
-fn world_clocks(selected: &[String], format: &str, here: &Zoned) -> HashMap<String, Value> {
+/// Each of the `selected` cities, by id, with its zone's offset from UTC
+/// now and how far it is from `here`. Views move UTC by the offset to show
+/// its time. Reads the zones with jiff, which caches them: nothing touches
+/// `TZ`. A city whose zone the system lacks is left out.
+fn world_clocks(selected: &[String], here: &Zoned) -> HashMap<String, Value> {
     let now = here.timestamp();
     selected
         .iter()
         .filter_map(|id| {
             let city = WORLD_CITIES.iter().find(|city| city.id == id)?;
             let zone = TimeZone::get(city.timezone).ok()?;
-            let there = now.to_zoned(zone);
-
-            let diff_str = format_offset(there.offset().seconds() - here.offset().seconds());
-            let rel_day = match there.date().cmp(&here.date()) {
-                std::cmp::Ordering::Less => "Yesterday",
-                std::cmp::Ordering::Equal => "Today",
-                std::cmp::Ordering::Greater => "Tomorrow",
-            };
-
+            let offset = zone.to_offset(now).seconds();
             Some((
                 city.id.to_string(),
                 json!({
@@ -1160,12 +1157,8 @@ fn world_clocks(selected: &[String], format: &str, here: &Zoned) -> HashMap<Stri
                     "city": city.city,
                     "country": city.country,
                     "timezone": city.timezone,
-                    "time": strftime(format, &there),
-                    "date": strftime("%a, %b %-d", &there),
-                    "offset": diff_str,
-                    "relative_day": rel_day,
-                    "hours": there.hour(),
-                    "minutes": there.minute(),
+                    "utc_offset": offset,
+                    "offset": format_offset(offset - here.offset().seconds()),
                 }),
             ))
         })
@@ -1559,6 +1552,9 @@ mod tests {
             active_bubble: None,
             selected_cities: Vec::new(),
             focused_timer: None,
+            last_state: None,
+            last_bubble: None,
+            refresh_at: Instant::now() + ZONE_REFRESH,
         }
     }
 
@@ -1598,12 +1594,10 @@ mod tests {
             .unwrap()
             .to_zoned(TimeZone::get("Europe/Paris").unwrap());
         let selected = vec!["tokyo".to_string(), "nowhere".to_string()];
-        let clocks = world_clocks(&selected, "%H:%M", &here);
+        let clocks = world_clocks(&selected, &here);
         assert_eq!(clocks.len(), 1, "unknown ids are left out");
         let tokyo = &clocks["tokyo"];
-        // 2025-12-06 06:46 in Paris is 14:46 in Tokyo.
-        assert_eq!(tokyo["time"], "14:46");
-        assert_eq!(tokyo["relative_day"], "Today");
+        assert_eq!(tokyo["utc_offset"], 9 * 3600);
         assert_eq!(tokyo["offset"], "+8h");
     }
 
@@ -1628,26 +1622,38 @@ mod tests {
     }
 
     #[test]
-    fn ticks_keep_their_pace_and_skip_missed_ones() {
-        let start = Instant::now();
-        let period = Duration::from_millis(500);
-        // On time: one period after the last, whenever the loop woke.
-        assert_eq!(
-            next_deadline(start, period, start + Duration::from_millis(10)),
-            start + period
-        );
-        // Three periods late: the next one is a period from now.
-        let late = start + Duration::from_millis(1500);
-        assert_eq!(next_deadline(start, period, late), late + period);
-    }
-
-    #[test]
     fn adding_time_stops_at_the_limit() {
         let mut timer = ActiveTimer::new("t1".into(), String::new(), MAX_DURATION);
         timer.add(MAX_DURATION);
-        assert!(timer.left_secs <= MAX_DURATION.as_secs());
+        assert!(timer.left(Instant::now()) <= MAX_DURATION);
         timer.pause();
         timer.add(Duration::from_secs(u64::MAX));
-        assert_eq!(timer.left_secs, MAX_DURATION.as_secs());
+        assert!(timer.left(Instant::now()) <= MAX_DURATION);
+        assert!(timer.left(Instant::now()) > MAX_DURATION - secs(1));
+    }
+
+    #[test]
+    fn the_loop_wakes_for_the_first_timer_to_end_or_the_zone_refresh() {
+        let mut plugin = plugin_with(vec![
+            ActiveTimer::new("t1".into(), String::new(), secs(600)),
+            ActiveTimer::new("t2".into(), String::new(), secs(5)),
+        ]);
+        let t2_end = plugin.timers[1].target().unwrap();
+        assert_eq!(plugin.next_wake(), t2_end);
+        plugin.timers[1].pause();
+        assert_eq!(plugin.next_wake(), plugin.refresh_at);
+    }
+
+    #[test]
+    fn the_state_stays_the_same_while_nothing_happens() {
+        let mut plugin = plugin_with(vec![ActiveTimer::new("t1".into(), String::new(), secs(60))]);
+        plugin.stopwatch.start();
+        plugin.stopwatch.lap();
+        let before = plugin.state();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(plugin.state(), before);
+        assert_eq!(plugin.bubble_payload(), plugin.bubble_payload());
+        plugin.timers[0].pause();
+        assert_ne!(plugin.state(), before);
     }
 }

@@ -1,5 +1,6 @@
 import QtQuick
 import qs.island
+import "Chrono.js" as Chrono
 
 // Hub Card and Desktop Widget for Chrono (Timer and Stopwatch)
 Item {
@@ -9,6 +10,18 @@ Item {
     readonly property string activeMode: payload?.mode === "stopwatch" ? "stopwatch" : "timer"
     readonly property var stopwatch: payload?.stopwatch ?? ({})
     readonly property var timer: payload?.timer ?? ({})
+    readonly property bool ticking: (timer.running && !timer.paused) || (stopwatch.running && !stopwatch.paused)
+
+    // The plugin publishes moments; this clock counts from them.
+    property real now: Date.now()
+    onPayloadChanged: now = Date.now()
+
+    Timer {
+        interval: root.activeMode === "stopwatch" ? 100 : 250
+        repeat: true
+        running: root.ticking && root.visible
+        onTriggered: root.now = Date.now()
+    }
 
     implicitHeight: mainColumn.implicitHeight
 
@@ -60,7 +73,7 @@ Item {
                     height: 32
                     line: 3
                     color: root.timer.paused ? Theme.muted : Theme.accent
-                    progress: root.timer.progress ?? 1
+                    progress: Chrono.timerProgress(root.timer, root.now)
                 }
 
                 Row {
@@ -98,7 +111,7 @@ Item {
                     clip: true
 
                     Text {
-                        text: root.timer.formatted ?? "00:00"
+                        text: Chrono.formatTimer(Chrono.timerLeft(root.timer, root.now))
                         color: Theme.foreground
                         font.pixelSize: Theme.textTitle
                         font.family: Theme.displayFamily
@@ -249,7 +262,7 @@ Item {
                     spacing: 2
 
                     Text {
-                        text: root.stopwatch.formatted ?? "00:00.0"
+                        text: Chrono.formatTenths(Chrono.stopwatchElapsed(root.stopwatch, root.now))
                         color: Theme.foreground
                         font.pixelSize: Theme.textTitle
                         font.family: Theme.displayFamily
