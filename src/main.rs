@@ -1132,14 +1132,7 @@ fn world_clocks(selected: &[String], format: &str, here: &Zoned) -> HashMap<Stri
             let zone = TimeZone::get(city.timezone).ok()?;
             let there = now.to_zoned(zone);
 
-            let diff_hours = (there.offset().seconds() - here.offset().seconds()) / 3600;
-            let diff_str = if diff_hours == 0 {
-                "Same time".to_string()
-            } else if diff_hours > 0 {
-                format!("+{diff_hours} hrs")
-            } else {
-                format!("{diff_hours} hrs")
-            };
+            let diff_str = format_offset(there.offset().seconds() - here.offset().seconds());
             let rel_day = match there.date().cmp(&here.date()) {
                 std::cmp::Ordering::Less => "Yesterday",
                 std::cmp::Ordering::Equal => "Today",
@@ -1163,6 +1156,19 @@ fn world_clocks(selected: &[String], format: &str, here: &Zoned) -> HashMap<Stri
             ))
         })
         .collect()
+}
+
+/// How far a zone is ahead of here, like `+8h`, `+4h30` or `-5h45`.
+fn format_offset(diff_secs: i32) -> String {
+    if diff_secs == 0 {
+        return "Same time".to_string();
+    }
+    let sign = if diff_secs > 0 { '+' } else { '-' };
+    let minutes = diff_secs.unsigned_abs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (hours, 0) => format!("{sign}{hours}h"),
+        (hours, rest) => format!("{sign}{hours}h{rest:02}"),
+    }
 }
 
 fn format_tenths(d: Duration) -> String {
@@ -1584,7 +1590,19 @@ mod tests {
         // 2025-12-06 06:46 in Paris is 14:46 in Tokyo.
         assert_eq!(tokyo["time"], "14:46");
         assert_eq!(tokyo["relative_day"], "Today");
-        assert_eq!(tokyo["offset"], "+8 hrs");
+        assert_eq!(tokyo["offset"], "+8h");
+    }
+
+    #[test]
+    fn offsets_show_hours_and_minutes() {
+        assert_eq!(format_offset(0), "Same time");
+        assert_eq!(format_offset(8 * 3600), "+8h");
+        assert_eq!(format_offset(-5 * 3600), "-5h");
+        // Paris to Mumbai in winter, Kathmandu, Newfoundland.
+        assert_eq!(format_offset(4 * 3600 + 1800), "+4h30");
+        assert_eq!(format_offset(4 * 3600 + 2700), "+4h45");
+        assert_eq!(format_offset(-(3 * 3600 + 1800)), "-3h30");
+        assert_eq!(format_offset(-1800), "-0h30");
     }
 
     #[test]
