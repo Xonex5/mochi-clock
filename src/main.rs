@@ -11,6 +11,15 @@ use mochi_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The longest timer: anything typed past it is refused, and adding time
+/// stops there.
+const MAX_DURATION: Duration = Duration::from_secs(99 * 3600);
+
+/// `from + duration`, held to [`MAX_DURATION`] so it can't overflow.
+fn deadline(from: Instant, duration: Duration) -> Instant {
+    from.checked_add(duration.min(MAX_DURATION)).unwrap_or(from)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
@@ -210,7 +219,7 @@ impl ActiveTimer {
             paused: false,
             formatted: format_timer(duration),
             progress: 1.0,
-            target_instant: Some(Instant::now() + duration),
+            target_instant: Some(deadline(Instant::now(), duration)),
         }
     }
 
@@ -230,7 +239,10 @@ impl ActiveTimer {
     fn resume(&mut self) {
         if self.running && self.paused {
             self.paused = false;
-            self.target_instant = Some(Instant::now() + Duration::from_secs(self.left_secs));
+            self.target_instant = Some(deadline(
+                Instant::now(),
+                Duration::from_secs(self.left_secs),
+            ));
         }
     }
 
@@ -243,15 +255,23 @@ impl ActiveTimer {
     }
 
     fn add(&mut self, extra: Duration) {
-        let extra_secs = extra.as_secs();
-        self.total_secs += extra_secs;
-        self.left_secs += extra_secs;
-        if !self.paused {
-            if let Some(target) = self.target_instant {
-                self.target_instant = Some(target + extra);
-            } else {
-                self.target_instant = Some(Instant::now() + Duration::from_secs(self.left_secs));
+        let max = MAX_DURATION.as_secs();
+        let now = Instant::now();
+        let left_now = match self.target_instant {
+            Some(target) if !self.paused => {
+                target.saturating_duration_since(now).as_secs_f64().ceil() as u64
             }
+            _ => self.left_secs,
+        };
+        // Held to the longest timer: what's left never goes past it.
+        let extra_secs = extra.as_secs().min(max.saturating_sub(left_now));
+        self.total_secs = self.total_secs.saturating_add(extra_secs);
+        self.left_secs = left_now + extra_secs;
+        if !self.paused {
+            self.target_instant = Some(match self.target_instant {
+                Some(target) => deadline(target, Duration::from_secs(extra_secs)),
+                None => deadline(now, Duration::from_secs(self.left_secs)),
+            });
         }
         self.formatted = format_timer(Duration::from_secs(self.left_secs));
         let total = self.total_secs.max(1) as f64;
@@ -423,7 +443,10 @@ impl ChronoPlugin {
                     }
                 } else {
                     (
-                        Duration::from_secs(self.settings.default_timer_minutes * 60),
+                        Duration::from_secs(
+                            self.settings.default_timer_minutes.saturating_mul(60),
+                        )
+                        .min(MAX_DURATION),
                         None,
                     )
                 };
@@ -1295,12 +1318,16 @@ fn parse_duration(input: &str) -> Option<Duration> {
         if parts.len() == 2 {
             let m: u64 = parts[0].trim().parse().ok()?;
             let sec: u64 = parts[1].trim().parse().ok()?;
-            return Some(Duration::from_secs(m * 60 + sec));
+            return capped_secs(m.checked_mul(60)?.checked_add(sec)?);
         } else if parts.len() == 3 {
             let h: u64 = parts[0].trim().parse().ok()?;
             let m: u64 = parts[1].trim().parse().ok()?;
             let sec: u64 = parts[2].trim().parse().ok()?;
-            return Some(Duration::from_secs(h * 3600 + m * 60 + sec));
+            let total = h
+                .checked_mul(3600)?
+                .checked_add(m.checked_mul(60)?)?
+                .checked_add(sec)?;
+            return capped_secs(total);
         }
     }
 
@@ -1336,16 +1363,28 @@ fn parse_duration(input: &str) -> Option<Duration> {
     }
 
     if matched {
-        return Some(Duration::from_secs_f64(total_secs.max(1.0)));
+        return capped_secs_f64(total_secs.max(1.0));
     }
 
     if let Ok(num) = s.parse::<f64>() {
         if num > 0.0 {
-            return Some(Duration::from_secs_f64((num * 60.0).max(1.0)));
+            return capped_secs_f64((num * 60.0).max(1.0));
         }
     }
 
     None
+}
+
+/// `secs` as a duration, or `None` past [`MAX_DURATION`].
+fn capped_secs(secs: u64) -> Option<Duration> {
+    let duration = Duration::from_secs(secs);
+    (duration <= MAX_DURATION).then_some(duration)
+}
+
+/// Like [`capped_secs`], and `None` for infinity or NaN too.
+fn capped_secs_f64(secs: f64) -> Option<Duration> {
+    let duration = Duration::try_from_secs_f64(secs).ok()?;
+    (duration <= MAX_DURATION).then_some(duration)
 }
 
 fn play_alarm(custom_sound: Option<&str>, volume: u32) {
@@ -1378,4 +1417,42 @@ fn play_alarm(custom_sound: Option<&str>, volume: u32) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_or_infinite_durations_are_refused_not_panicking() {
+        for input in [
+            "inf",
+            "1e99",
+            "99999999999999999999m",
+            "99999999999999999999",
+            "18446744073709551615:00",
+            "18446744073709551615:00:00",
+            "100h",
+        ] {
+            assert_eq!(parse_duration(input), None, "{input}");
+            assert_eq!(parse_duration_and_label(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn durations_up_to_the_limit_still_parse() {
+        assert_eq!(parse_duration("99h"), Some(MAX_DURATION));
+        assert_eq!(parse_duration("5m"), Some(Duration::from_secs(300)));
+        assert_eq!(parse_duration("10:00"), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn adding_time_stops_at_the_limit() {
+        let mut timer = ActiveTimer::new("t1".into(), String::new(), MAX_DURATION);
+        timer.add(MAX_DURATION);
+        assert!(timer.left_secs <= MAX_DURATION.as_secs());
+        timer.pause();
+        timer.add(Duration::from_secs(u64::MAX));
+        assert_eq!(timer.left_secs, MAX_DURATION.as_secs());
+    }
 }
