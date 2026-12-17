@@ -376,13 +376,11 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
 
     plugin.publish(&ctx);
 
+    // An absolute deadline: events in between, like the media module's
+    // state, don't push the next tick back the way a fresh sleep each
+    // turn did.
+    let mut next_tick = Instant::now();
     loop {
-        let tick_duration = if plugin.stopwatch.running && !plugin.stopwatch.paused {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_millis(500)
-        };
-
         tokio::select! {
             event = ctx.next_event() => match event {
                 None => return Ok(()),
@@ -393,14 +391,30 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
                 }
                 Some(_) => {}
             },
-            _ = tokio::time::sleep(tick_duration) => {
+            _ = tokio::time::sleep_until(next_tick) => {
                 plugin.tick(&ctx);
+                next_tick = next_deadline(next_tick, plugin.tick_period(), Instant::now());
             }
         }
     }
 }
 
+/// The tick after `last`, one `period` on; when ticks fell behind, one
+/// `period` from `now` instead of a burst to catch up.
+fn next_deadline(last: Instant, period: Duration, now: Instant) -> Instant {
+    let next = last + period;
+    if next < now { now + period } else { next }
+}
+
 impl ChronoPlugin {
+    fn tick_period(&self) -> Duration {
+        if self.stopwatch.running && !self.stopwatch.paused {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(500)
+        }
+    }
+
     fn handle_command(&mut self, ctx: &ModuleCtx, command: ModuleCommand) {
         let action = command.action.clone();
         match action.as_str() {
@@ -1611,6 +1625,20 @@ mod tests {
         assert_eq!(strftime("%H:%M:%S", &here), "00:00:00");
         assert_eq!(strftime("%!", &here), "00:00:00");
         assert_eq!(strftime(DATE_FORMAT, &here), "Thursday, January 1, 1970");
+    }
+
+    #[test]
+    fn ticks_keep_their_pace_and_skip_missed_ones() {
+        let start = Instant::now();
+        let period = Duration::from_millis(500);
+        // On time: one period after the last, whenever the loop woke.
+        assert_eq!(
+            next_deadline(start, period, start + Duration::from_millis(10)),
+            start + period
+        );
+        // Three periods late: the next one is a period from now.
+        let late = start + Duration::from_millis(1500);
+        assert_eq!(next_deadline(start, period, late), late + period);
     }
 
     #[test]
