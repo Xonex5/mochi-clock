@@ -1835,4 +1835,191 @@ mod tests {
         plugin.timers[0].pause();
         assert_ne!(plugin.state(), before);
     }
+
+    /// Plays mochid over a socket: hello, then commands, reading what the
+    /// plugin sends back.
+    mod session {
+        use super::*;
+        use mochi_sdk::protocol::plugin::{CompositorState, FromPlugin, ToPlugin};
+        use mochi_sdk::{ArgValue, Args};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+        use tokio::net::UnixStream;
+        use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+        struct Mochid {
+            lines: Lines<BufReader<OwnedReadHalf>>,
+            writer: OwnedWriteHalf,
+            next: u64,
+        }
+
+        impl Mochid {
+            async fn start(session_dir: PathBuf) -> Self {
+                let (mochid, plugin) = UnixStream::pair().unwrap();
+                let (reader, mut writer) = mochid.into_split();
+                let hello = ToPlugin::Hello {
+                    api: mochi_sdk::API,
+                    version: "test".into(),
+                    module: "chrono".into(),
+                    // Tests stay quiet and leave the media alone.
+                    settings: json!({ "sound": false, "pause_media": false }),
+                    data_dir: session_dir.clone(),
+                    session_dir,
+                    compositor: CompositorState::default(),
+                };
+                writer
+                    .write_all(&mochi_sdk::protocol::encode(&hello).unwrap())
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    let ctx = ModuleCtx::over(plugin).await.unwrap();
+                    run(ctx).await.unwrap();
+                });
+                let mut mochid = Self {
+                    lines: BufReader::new(reader).lines(),
+                    writer,
+                    next: 0,
+                };
+                assert!(matches!(
+                    mochid.read().await,
+                    Some(FromPlugin::Hello { .. })
+                ));
+                mochid
+            }
+
+            /// The next message, or `None` when none comes for `wait`.
+            async fn read_within(&mut self, wait: Duration) -> Option<FromPlugin> {
+                let line = tokio::time::timeout(wait, self.lines.next_line())
+                    .await
+                    .ok()?;
+                Some(mochi_sdk::protocol::decode(&line.unwrap()?).unwrap())
+            }
+
+            async fn read(&mut self) -> Option<FromPlugin> {
+                self.read_within(Duration::from_secs(2)).await
+            }
+
+            /// Runs an action; returns its reply's error and the messages
+            /// sent before it.
+            async fn command(
+                &mut self,
+                action: &str,
+                args: &[(&str, &str)],
+            ) -> (Option<String>, Vec<FromPlugin>) {
+                self.next += 1;
+                let id = self.next;
+                let args: Args = args
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), ArgValue::String(value.to_string())))
+                    .collect();
+                let command = ToPlugin::Command {
+                    id,
+                    action: action.into(),
+                    args,
+                };
+                self.writer
+                    .write_all(&mochi_sdk::protocol::encode(&command).unwrap())
+                    .await
+                    .unwrap();
+                let mut before = Vec::new();
+                loop {
+                    match self.read().await.expect("a reply") {
+                        FromPlugin::Reply { id: got, error, .. } if got == id => {
+                            return (error, before);
+                        }
+                        other => before.push(other),
+                    }
+                }
+            }
+        }
+
+        fn publishes(messages: &[FromPlugin]) -> usize {
+            messages
+                .iter()
+                .filter(|m| matches!(m, FromPlugin::PublishState { .. }))
+                .count()
+        }
+
+        #[tokio::test]
+        async fn the_plugin_publishes_on_change_and_refuses_unknown_ids() {
+            let dir = scratch_dir("session");
+            let mut mochid = Mochid::start(dir.clone()).await;
+            assert!(matches!(
+                mochid.read().await,
+                Some(FromPlugin::PublishState { .. })
+            ));
+
+            let (error, sent) = mochid
+                .command("timer_start", &[("duration", "10 min Tea")])
+                .await;
+            assert_eq!(error, None);
+            assert_eq!(publishes(&sent), 1);
+            assert!(
+                sent.iter()
+                    .any(|m| matches!(m, FromPlugin::ShowBubble { .. }))
+            );
+
+            // A running timer and stopwatch: nothing more until something
+            // happens.
+            let (error, _) = mochid.command("stopwatch_start", &[]).await;
+            assert_eq!(error, None);
+            assert!(
+                mochid
+                    .read_within(Duration::from_millis(1200))
+                    .await
+                    .is_none()
+            );
+
+            // The same state again isn't sent.
+            let (_, sent) = mochid.command("mode", &[("mode", "stopwatch")]).await;
+            assert_eq!(publishes(&sent), 0);
+
+            let (error, _) = mochid.command("timer_stop", &[("id", "t9")]).await;
+            assert_eq!(error.as_deref(), Some("no timer with id 't9'"));
+            let (error, _) = mochid
+                .command("clock_add_city", &[("city", "atlantis")])
+                .await;
+            assert!(error.is_some());
+            let (error, _) = mochid.command("timer_start", &[("duration", "inf")]).await;
+            assert!(error.is_some());
+
+            // Without an id, stop takes the active timer only.
+            mochid.command("timer_start", &[("duration", "5m")]).await;
+            let (error, sent) = mochid.command("timer_stop", &[]).await;
+            assert_eq!(error, None);
+            let Some(FromPlugin::PublishState { state }) = sent
+                .into_iter()
+                .find(|m| matches!(m, FromPlugin::PublishState { .. }))
+            else {
+                panic!("no state after timer_stop");
+            };
+            assert_eq!(state["timer"]["count"], 1);
+
+            let (error, _) = mochid
+                .command("clock_add_city", &[("city", "mumbai")])
+                .await;
+            assert_eq!(error, None);
+            let saved = std::fs::read_to_string(dir.join("state.json")).unwrap();
+            assert!(saved.contains("mumbai"), "{saved}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn a_short_timer_ends_on_time() {
+            let dir = scratch_dir("ends");
+            let mut mochid = Mochid::start(dir.clone()).await;
+            mochid.read().await;
+            let (error, _) = mochid.command("timer_start", &[("duration", "1s")]).await;
+            assert_eq!(error, None);
+            let started = std::time::Instant::now();
+            loop {
+                match mochid.read().await.expect("the timer to end") {
+                    FromPlugin::Present { .. } => break,
+                    _ => continue,
+                }
+            }
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(1300), "{took:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
