@@ -1,6 +1,7 @@
 //! Chrono Mochi plugin: All-in-one Clock, Stopwatch, and Countdown Timer.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -88,7 +89,7 @@ struct Lap {
     formatted_total: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct StopwatchSession {
     index: usize,
     formatted_total: String,
@@ -343,6 +344,46 @@ impl ActiveTimer {
     }
 }
 
+/// What the plugin keeps across mochid restarts, in the session directory.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    selected_cities: Option<Vec<String>>,
+    alarm_volume: Option<u32>,
+    history: Vec<StopwatchSession>,
+    runs_saved: usize,
+}
+
+impl Saved {
+    const FILE: &str = "state.json";
+
+    /// What `dir` holds, or nothing saved when it holds nothing readable.
+    fn load(dir: &Path) -> Self {
+        match std::fs::read(dir.join(Self::FILE)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                report(&format!("ignoring the saved state: {error}"));
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Writes a temporary file next to the saved one and renames it over,
+    /// so a crash leaves the old state or the new one, never half.
+    fn store(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let temporary = dir.join(format!("{}.tmp", Self::FILE));
+        std::fs::write(&temporary, serde_json::to_vec(self)?)?;
+        std::fs::rename(&temporary, dir.join(Self::FILE))
+    }
+}
+
+/// mochid logs what a plugin prints on stderr.
+#[allow(clippy::print_stderr)]
+fn report(message: &str) {
+    eprintln!("chrono: {message}");
+}
+
 struct ChronoPlugin {
     settings: Settings,
     mode: String,
@@ -360,9 +401,67 @@ struct ChronoPlugin {
     last_bubble: Option<Value>,
     /// When world clocks read their zones' offsets again.
     refresh_at: Instant,
+    /// Where [`Saved`] goes, and what was last written there.
+    session_dir: PathBuf,
+    last_saved: Saved,
 }
 
 impl ChronoPlugin {
+    fn new(settings: Settings, session_dir: PathBuf) -> Self {
+        let saved = Saved::load(&session_dir);
+        let mut stopwatch = Stopwatch::new();
+        stopwatch.history = saved.history.iter().take(5).cloned().collect();
+        stopwatch.runs_saved = saved.runs_saved;
+        let selected_cities = match &saved.selected_cities {
+            Some(cities) => cities
+                .iter()
+                .filter(|id| WORLD_CITIES.iter().any(|city| city.id == id.as_str()))
+                .cloned()
+                .collect(),
+            None => vec!["paris".into(), "tokyo".into(), "new_york".into()],
+        };
+        let alarm_volume = saved.alarm_volume.unwrap_or(settings.alarm_volume).min(100);
+        Self {
+            settings,
+            mode: "timer".to_string(),
+            stopwatch,
+            timers: Vec::new(),
+            next_timer_id: 0,
+            alarm_volume,
+            media_playing: false,
+            active_bubble: None,
+            selected_cities,
+            focused_timer: None,
+            last_state: None,
+            last_bubble: None,
+            refresh_at: Instant::now() + ZONE_REFRESH,
+            session_dir,
+            last_saved: saved,
+        }
+    }
+
+    fn saved(&self) -> Saved {
+        Saved {
+            selected_cities: Some(self.selected_cities.clone()),
+            alarm_volume: Some(self.alarm_volume),
+            history: self.stopwatch.history.clone(),
+            runs_saved: self.stopwatch.runs_saved,
+        }
+    }
+
+    /// Writes what's kept across restarts when it changed since the last
+    /// write.
+    fn save(&mut self) {
+        let saved = self.saved();
+        if saved == self.last_saved {
+            return;
+        }
+        match saved.store(&self.session_dir) {
+            Ok(()) => self.last_saved = saved,
+            Err(error) => report(&format!("cannot save the state: {error}")),
+        }
+    }
+
     /// The timer `id` names, or the active one without an id or with an
     /// empty one, which views send when they have none.
     fn timer_index(&self, id: Option<&str>) -> Result<usize, String> {
@@ -414,22 +513,7 @@ fn main() -> ExitCode {
 
 async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
     let settings: Settings = ctx.settings()?;
-    let init_volume = settings.alarm_volume.min(100);
-    let mut plugin = ChronoPlugin {
-        settings,
-        mode: "timer".to_string(),
-        stopwatch: Stopwatch::new(),
-        timers: Vec::new(),
-        next_timer_id: 0,
-        alarm_volume: init_volume,
-        media_playing: false,
-        active_bubble: None,
-        selected_cities: vec!["paris".into(), "tokyo".into(), "new_york".into()],
-        focused_timer: None,
-        last_state: None,
-        last_bubble: None,
-        refresh_at: Instant::now() + ZONE_REFRESH,
-    };
+    let mut plugin = ChronoPlugin::new(settings, ctx.session_dir().to_owned());
 
     plugin.publish(&ctx);
 
@@ -447,6 +531,7 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
             },
             _ = tokio::time::sleep_until(wake) => plugin.tick(&ctx),
         }
+        plugin.save();
     }
 }
 
@@ -1575,22 +1660,58 @@ mod tests {
         assert_eq!(numbers, [7, 6, 5, 4, 3]);
     }
 
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chrono-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     fn plugin_with(timers: Vec<ActiveTimer>) -> ChronoPlugin {
-        ChronoPlugin {
-            settings: Settings::default(),
-            mode: "timer".into(),
-            stopwatch: Stopwatch::new(),
-            timers,
-            next_timer_id: 0,
-            alarm_volume: 80,
-            media_playing: false,
-            active_bubble: None,
-            selected_cities: Vec::new(),
-            focused_timer: None,
-            last_state: None,
-            last_bubble: None,
-            refresh_at: Instant::now() + ZONE_REFRESH,
-        }
+        let mut plugin = ChronoPlugin::new(Settings::default(), scratch_dir("unsaved"));
+        plugin.timers = timers;
+        plugin.selected_cities.clear();
+        plugin
+    }
+
+    #[test]
+    fn cities_volume_and_history_outlast_a_restart() {
+        let dir = scratch_dir("saved");
+        let mut plugin = ChronoPlugin::new(Settings::default(), dir.clone());
+        assert_eq!(plugin.selected_cities, ["paris", "tokyo", "new_york"]);
+        plugin.selected_cities = vec!["mumbai".into()];
+        plugin.alarm_volume = 35;
+        plugin.stopwatch.start();
+        plugin.stopwatch.accumulated = secs(3);
+        plugin.stopwatch.pause();
+        plugin.stopwatch.reset("12:00:00");
+        plugin.save();
+        assert!(!dir.join("state.json.tmp").exists());
+
+        let again = ChronoPlugin::new(Settings::default(), dir.clone());
+        assert_eq!(again.selected_cities, ["mumbai"]);
+        assert_eq!(again.alarm_volume, 35);
+        assert_eq!(again.stopwatch.history, plugin.stopwatch.history);
+        assert_eq!(again.stopwatch.runs_saved, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_or_odd_saved_state_is_survivable() {
+        let dir = scratch_dir("broken");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), "{ not json").unwrap();
+        let plugin = ChronoPlugin::new(Settings::default(), dir.clone());
+        assert_eq!(plugin.selected_cities.len(), 3);
+
+        std::fs::write(
+            dir.join("state.json"),
+            r#"{"selected_cities":["tokyo","atlantis"],"alarm_volume":900}"#,
+        )
+        .unwrap();
+        let plugin = ChronoPlugin::new(Settings::default(), dir.clone());
+        assert_eq!(plugin.selected_cities, ["tokyo"]);
+        assert_eq!(plugin.alarm_volume, 100);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
