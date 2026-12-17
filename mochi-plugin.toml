@@ -64,6 +64,10 @@ args = [
 ]
 
 [[actions]]
+name = "timer_stop_all"
+description = "Stop and remove every timer"
+
+[[actions]]
 name = "timer_add"
 description = "Add time to a timer"
 args = [

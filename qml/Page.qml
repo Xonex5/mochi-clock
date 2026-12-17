@@ -1565,7 +1565,7 @@ Item {
                                 text: "Stop all"
                                 icon: "stop"
                                 tone: "ghost"
-                                onClicked: Daemon.command("chrono", "timer_stop", [])
+                                onClicked: Daemon.command("chrono", "timer_stop_all", [])
                             }
                         }
 

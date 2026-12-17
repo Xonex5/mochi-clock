@@ -493,16 +493,17 @@ impl ChronoPlugin {
                 }
                 Err(error) => command.reply(Err(error)),
             },
-            "timer_stop" => {
-                if let Some(id) = command.args.str("id") {
-                    if let Err(error) = self.timer_index(Some(id)) {
-                        command.reply(Err(error));
-                        return;
-                    }
-                    self.timers.retain(|t| t.id != id);
-                } else {
-                    self.timers.clear();
+            "timer_stop" => match self.timer_index(command.args.str("id")) {
+                Ok(index) => {
+                    self.timers.remove(index);
+                    self.sync_bubble(ctx);
+                    self.publish(ctx);
+                    command.reply(Ok(()));
                 }
+                Err(error) => command.reply(Err(error)),
+            },
+            "timer_stop_all" => {
+                self.timers.clear();
                 self.sync_bubble(ctx);
                 self.publish(ctx);
                 command.reply(Ok(()));
