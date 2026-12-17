@@ -87,6 +87,8 @@ struct Stopwatch {
     last_lap_total: Duration,
     laps: Vec<Lap>,
     history: Vec<StopwatchSession>,
+    /// Runs saved so far, kept history or not: the next one's number.
+    runs_saved: usize,
 }
 
 impl Stopwatch {
@@ -99,6 +101,7 @@ impl Stopwatch {
             last_lap_total: Duration::ZERO,
             laps: Vec::new(),
             history: Vec::new(),
+            runs_saved: 0,
         }
     }
 
@@ -153,11 +156,11 @@ impl Stopwatch {
     fn reset(&mut self, timestamp: &str) {
         let total = self.elapsed();
         if total.as_millis() > 0 {
-            let session_idx = self.history.len() + 1;
+            self.runs_saved += 1;
             self.history.insert(
                 0,
                 StopwatchSession {
-                    index: session_idx,
+                    index: self.runs_saved,
                     formatted_total: format_tenths(total),
                     total_ms: total.as_millis() as u64,
                     lap_count: self.laps.len(),
@@ -606,6 +609,8 @@ impl ChronoPlugin {
             }
             "stopwatch_clear_history" => {
                 self.stopwatch.history.clear();
+                // A cleared history counts from run #1 again.
+                self.stopwatch.runs_saved = 0;
                 self.publish(ctx);
                 command.reply(Ok(()));
             }
@@ -1547,6 +1552,19 @@ mod tests {
         }
         // timer_add takes a duration alone.
         assert_eq!(parse_duration("5m Tea"), None);
+    }
+
+    #[test]
+    fn each_run_gets_the_next_number_after_the_history_is_full() {
+        let mut stopwatch = Stopwatch::new();
+        for _ in 0..7 {
+            stopwatch.start();
+            stopwatch.accumulated = secs(1);
+            stopwatch.pause();
+            stopwatch.reset("12:00:00");
+        }
+        let numbers: Vec<usize> = stopwatch.history.iter().map(|run| run.index).collect();
+        assert_eq!(numbers, [7, 6, 5, 4, 3]);
     }
 
     #[test]
