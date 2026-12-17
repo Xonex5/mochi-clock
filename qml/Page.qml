@@ -19,6 +19,25 @@ Item {
     readonly property var worldClocks: clock.world_clocks ?? ({})
     readonly property var availableCities: clock.available_cities ?? []
 
+    readonly property bool showGlobalShortcuts: stopwatch.show_global_shortcuts ?? false
+    readonly property string globalKeyPause: stopwatch.global_key_pause ?? "Super+K"
+    readonly property string globalKeyLap: stopwatch.global_key_lap ?? "Super+Shift+K"
+    readonly property string globalKeyReset: stopwatch.global_key_reset ?? "Super+Ctrl+R"
+    property bool showShortcutsGuide: false
+    property string copiedFeedback: ""
+
+    Timer {
+        id: feedbackTimer
+        interval: 1800
+        onTriggered: root.copiedFeedback = ""
+    }
+
+    function copyToClipboard(text, label) {
+        Daemon.command("chrono", "copy", [text]);
+        root.copiedFeedback = label ? `Copied: ${label}` : "Copied to clipboard!";
+        feedbackTimer.restart();
+    }
+
     property bool use12hFormat: false
     property int timerMinutes: 5
     property int timerSeconds: 0
@@ -760,7 +779,7 @@ Item {
                                 Row {
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 16
+                                    spacing: 12
 
                                     Text {
                                         text: "In-App"
@@ -771,13 +790,45 @@ Item {
                                         horizontalAlignment: Text.AlignHCenter
                                     }
 
-                                    Text {
-                                        text: "Global"
-                                        color: Theme.muted
-                                        font.pixelSize: Theme.textCaption
-                                        font.family: Theme.fontFamily
-                                        width: 100
-                                        horizontalAlignment: Text.AlignHCenter
+                                    Row {
+                                        visible: root.showGlobalShortcuts
+                                        spacing: 4
+                                        anchors.verticalCenter: parent.verticalCenter
+
+                                        Text {
+                                            text: "Global"
+                                            color: Theme.muted
+                                            font.pixelSize: Theme.textCaption
+                                            font.family: Theme.fontFamily
+                                            width: 80
+                                            horizontalAlignment: Text.AlignHCenter
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        Rectangle {
+                                            width: 14
+                                            height: 14
+                                            radius: 7
+                                            color: infoHover.containsMouse ? Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.15) : Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.08)
+                                            anchors.verticalCenter: parent.verticalCenter
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "i"
+                                                color: Theme.foreground
+                                                font.pixelSize: 9
+                                                font.family: Theme.displayFamily
+                                                font.weight: Font.Bold
+                                            }
+
+                                            MouseArea {
+                                                id: infoHover
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.showShortcutsGuide = true
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -805,7 +856,7 @@ Item {
                                 Row {
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 16
+                                    spacing: 12
 
                                     Item {
                                         width: 50
@@ -817,12 +868,18 @@ Item {
                                     }
 
                                     Item {
-                                        width: 100
+                                        visible: root.showGlobalShortcuts
+                                        width: 98
                                         height: 20
                                         Kbd {
                                             anchors.centerIn: parent
-                                            key: "Super+K"
+                                            key: root.globalKeyPause
                                             textColor: Theme.accent
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.copyToClipboard("mochi ipc chrono stopwatch_pause", "Start/Pause command")
                                         }
                                     }
                                 }
@@ -845,7 +902,7 @@ Item {
                                 Row {
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 16
+                                    spacing: 12
 
                                     Item {
                                         width: 50
@@ -857,12 +914,18 @@ Item {
                                     }
 
                                     Item {
-                                        width: 100
+                                        visible: root.showGlobalShortcuts
+                                        width: 98
                                         height: 20
                                         Kbd {
                                             anchors.centerIn: parent
-                                            key: "Super+Shift+K"
+                                            key: root.globalKeyLap
                                             textColor: Theme.accent
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.copyToClipboard("mochi ipc chrono stopwatch_lap", "Lap command")
                                         }
                                     }
                                 }
@@ -885,7 +948,7 @@ Item {
                                 Row {
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 16
+                                    spacing: 12
 
                                     Item {
                                         width: 50
@@ -897,14 +960,56 @@ Item {
                                     }
 
                                     Item {
-                                        width: 100
+                                        visible: root.showGlobalShortcuts
+                                        width: 98
                                         height: 20
                                         Kbd {
                                             anchors.centerIn: parent
-                                            key: "Super+Ctrl+R"
+                                            key: root.globalKeyReset
                                             textColor: Theme.danger
                                         }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.copyToClipboard("mochi ipc chrono stopwatch_reset", "Reset command")
+                                        }
                                     }
+                                }
+                            }
+
+                            // Guide Trigger Row
+                            Rectangle {
+                                width: parent.width
+                                height: 24
+                                radius: 4
+                                color: guideRowMouse.containsMouse ? Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.08) : Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.03)
+
+                                Row {
+                                    anchors.centerIn: parent
+                                    spacing: 6
+
+                                    Symbol {
+                                        name: "keyboard"
+                                        size: 13
+                                        color: Theme.accent
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    Text {
+                                        text: root.showGlobalShortcuts ? "Click key to copy command · View Guide" : "Setup Global Keybinds (Hyprland, Sway...)"
+                                        color: Theme.muted
+                                        font.pixelSize: 10
+                                        font.family: Theme.fontFamily
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: guideRowMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.showShortcutsGuide = true
                                 }
                             }
                         }
@@ -1833,4 +1938,346 @@ Item {
                 }
             }
         }
+
+    // ================= GLOBAL SHORTCUTS SETUP MODAL =================
+    Rectangle {
+        id: shortcutsGuideOverlay
+        visible: root.showShortcutsGuide
+        anchors.fill: parent
+        color: Qt.rgba(0, 0, 0, 0.72)
+        z: 999
+
+        // Dismiss on clicking backdrop
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.showShortcutsGuide = false
+        }
+
+        Rectangle {
+            id: shortcutsGuideBox
+            property string selectedComp: "hyprland"
+
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 32, 530)
+            height: Math.min(parent.height - 32, modalCol.implicitHeight + 36)
+            radius: Theme.radiusLarge
+            color: Theme.surface
+            border.width: 1
+            border.color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.14)
+
+            MouseArea {
+                anchors.fill: parent
+                // Absorb clicks inside modal
+            }
+
+            Flickable {
+                anchors.fill: parent
+                anchors.margins: 18
+                contentWidth: width
+                contentHeight: modalCol.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+
+                Column {
+                    id: modalCol
+                    width: parent.width
+                    spacing: 10
+
+                    // Modal Header
+                    Item {
+                        width: parent.width
+                        height: 28
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
+
+                            Symbol {
+                                name: "keyboard"
+                                size: 18
+                                color: Theme.accent
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Text {
+                                text: "Global Shortcuts Setup"
+                                color: Theme.foreground
+                                font.pixelSize: Theme.textSubheading
+                                font.family: Theme.fontFamily
+                                font.weight: Font.Bold
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+
+                        IconButton {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            icon: "close"
+                            size: 16
+                            onClicked: root.showShortcutsGuide = false
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: "On Wayland, global shortcuts are handled by your window manager or compositor via Mochi IPC. Bind these commands to control the stopwatch from any app or game."
+                        color: Theme.muted
+                        font.pixelSize: Theme.textCaption
+                        font.family: Theme.fontFamily
+                    }
+
+                    // IPC Commands Section
+                    Rectangle {
+                        width: parent.width
+                        radius: Theme.radiusSmall
+                        color: Theme.raised
+                        implicitHeight: cmdCol.implicitHeight + 16
+
+                        Column {
+                            id: cmdCol
+                            width: parent.width - 20
+                            anchors.centerIn: parent
+                            spacing: 6
+
+                            // Row: Pause
+                            Item {
+                                width: parent.width
+                                height: 24
+
+                                Text {
+                                    text: "Start / Pause"
+                                    color: Theme.foreground
+                                    font.pixelSize: 11
+                                    font.family: Theme.fontFamily
+                                    font.weight: Font.DemiBold
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 85
+                                }
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 90
+                                    anchors.right: copyPauseBtn.left
+                                    anchors.rightMargin: 8
+                                    height: 22
+                                    radius: 4
+                                    color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.05)
+                                    anchors.verticalCenter: parent.verticalCenter
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "mochi ipc chrono stopwatch_pause"
+                                        color: Theme.muted
+                                        font.pixelSize: 10
+                                        font.family: Theme.displayFamily
+                                    }
+                                }
+
+                                Button {
+                                    id: copyPauseBtn
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Copy"
+                                    icon: "copy"
+                                    tone: "ghost"
+                                    height: 22
+                                    onClicked: root.copyToClipboard("mochi ipc chrono stopwatch_pause", "Start/Pause command")
+                                }
+                            }
+
+                            // Row: Lap
+                            Item {
+                                width: parent.width
+                                height: 24
+
+                                Text {
+                                    text: "Record Lap"
+                                    color: Theme.foreground
+                                    font.pixelSize: 11
+                                    font.family: Theme.fontFamily
+                                    font.weight: Font.DemiBold
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 85
+                                }
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 90
+                                    anchors.right: copyLapBtn.left
+                                    anchors.rightMargin: 8
+                                    height: 22
+                                    radius: 4
+                                    color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.05)
+                                    anchors.verticalCenter: parent.verticalCenter
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "mochi ipc chrono stopwatch_lap"
+                                        color: Theme.muted
+                                        font.pixelSize: 10
+                                        font.family: Theme.displayFamily
+                                    }
+                                }
+
+                                Button {
+                                    id: copyLapBtn
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Copy"
+                                    icon: "copy"
+                                    tone: "ghost"
+                                    height: 22
+                                    onClicked: root.copyToClipboard("mochi ipc chrono stopwatch_lap", "Lap command")
+                                }
+                            }
+
+                            // Row: Reset
+                            Item {
+                                width: parent.width
+                                height: 24
+
+                                Text {
+                                    text: "Reset"
+                                    color: Theme.foreground
+                                    font.pixelSize: 11
+                                    font.family: Theme.fontFamily
+                                    font.weight: Font.DemiBold
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 85
+                                }
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 90
+                                    anchors.right: copyResetBtn.left
+                                    anchors.rightMargin: 8
+                                    height: 22
+                                    radius: 4
+                                    color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.05)
+                                    anchors.verticalCenter: parent.verticalCenter
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "mochi ipc chrono stopwatch_reset"
+                                        color: Theme.muted
+                                        font.pixelSize: 10
+                                        font.family: Theme.displayFamily
+                                    }
+                                }
+
+                                Button {
+                                    id: copyResetBtn
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Copy"
+                                    icon: "copy"
+                                    tone: "ghost"
+                                    height: 22
+                                    onClicked: root.copyToClipboard("mochi ipc chrono stopwatch_reset", "Reset command")
+                                }
+                            }
+                        }
+                    }
+
+                    // Compositor Tabs
+                    Segmented {
+                        width: parent.width
+                        height: 28
+                        options: [
+                            { "value": "hyprland", "label": "Hyprland" },
+                            { "value": "sway", "label": "Sway / i3" },
+                            { "value": "niri", "label": "Niri" },
+                            { "value": "river", "label": "River" }
+                        ]
+                        current: shortcutsGuideBox.selectedComp
+                        onPicked: val => shortcutsGuideBox.selectedComp = val
+                    }
+
+                    // Snippet Box
+                    Rectangle {
+                        width: parent.width
+                        height: 84
+                        radius: Theme.radiusSmall
+                        color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.04)
+                        border.width: 1
+                        border.color: Qt.rgba(Theme.foreground.r, Theme.foreground.g, Theme.foreground.b, 0.08)
+
+                        Text {
+                            anchors.fill: parent
+                            anchors.margins: 10
+                            font.pixelSize: 10
+                            font.family: Theme.displayFamily
+                            color: Theme.foreground
+                            text: {
+                                if (shortcutsGuideBox.selectedComp === "hyprland") {
+                                    return "# ~/.config/hypr/hyprland.conf\nbind = SUPER, K, exec, mochi ipc chrono stopwatch_pause\nbind = SUPER SHIFT, K, exec, mochi ipc chrono stopwatch_lap\nbind = SUPER CTRL, R, exec, mochi ipc chrono stopwatch_reset";
+                                } else if (shortcutsGuideBox.selectedComp === "sway") {
+                                    return "# ~/.config/sway/config\nbindsym $mod+k exec mochi ipc chrono stopwatch_pause\nbindsym $mod+Shift+k exec mochi ipc chrono stopwatch_lap\nbindsym $mod+Ctrl+r exec mochi ipc chrono stopwatch_reset";
+                                } else if (shortcutsGuideBox.selectedComp === "niri") {
+                                    return "// ~/.config/niri/config.kdl\nMod+K { spawn \"mochi\" \"ipc\" \"chrono\" \"stopwatch_pause\"; }\nMod+Shift+K { spawn \"mochi\" \"ipc\" \"chrono\" \"stopwatch_lap\"; }\nMod+Ctrl+R { spawn \"mochi\" \"ipc\" \"chrono\" \"stopwatch_reset\"; }";
+                                } else {
+                                    return "// ~/.config/river/init\nriverctl map normal Mod4 K spawn \"mochi ipc chrono stopwatch_pause\"\nriverctl map normal Mod4+Shift K spawn \"mochi ipc chrono stopwatch_lap\"\nriverctl map normal Mod4+Control R spawn \"mochi ipc chrono stopwatch_reset\"";
+                                }
+                            }
+                        }
+
+                        Button {
+                            anchors.top: parent.top
+                            anchors.topMargin: 6
+                            anchors.right: parent.right
+                            anchors.rightMargin: 6
+                            text: "Copy"
+                            icon: "copy"
+                            tone: "ghost"
+                            height: 22
+                            onClicked: {
+                                let snip = "";
+                                if (shortcutsGuideBox.selectedComp === "hyprland") {
+                                    snip = "bind = SUPER, K, exec, mochi ipc chrono stopwatch_pause\nbind = SUPER SHIFT, K, exec, mochi ipc chrono stopwatch_lap\nbind = SUPER CTRL, R, exec, mochi ipc chrono stopwatch_reset";
+                                } else if (shortcutsGuideBox.selectedComp === "sway") {
+                                    snip = "bindsym $mod+k exec mochi ipc chrono stopwatch_pause\nbindsym $mod+Shift+k exec mochi ipc chrono stopwatch_lap\nbindsym $mod+Ctrl+r exec mochi ipc chrono stopwatch_reset";
+                                } else if (shortcutsGuideBox.selectedComp === "niri") {
+                                    snip = 'Mod+K { spawn "mochi" "ipc" "chrono" "stopwatch_pause"; }\nMod+Shift+K { spawn "mochi" "ipc" "chrono" "stopwatch_lap"; }\nMod+Ctrl+R { spawn "mochi" "ipc" "chrono" "stopwatch_reset"; }';
+                                } else {
+                                    snip = 'riverctl map normal Mod4 K spawn "mochi ipc chrono stopwatch_pause"\nriverctl map normal Mod4+Shift K spawn "mochi ipc chrono stopwatch_lap"\nriverctl map normal Mod4+Control R spawn "mochi ipc chrono stopwatch_reset"';
+                                }
+                                root.copyToClipboard(snip, `${shortcutsGuideBox.selectedComp} config`);
+                            }
+                        }
+                    }
+
+                    // Config note
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: "To display your global keys in the stopwatch table, add to ~/.config/mochi/config.toml:\n[module.chrono]\nshow_global_shortcuts = true"
+                        color: Theme.muted
+                        font.pixelSize: 10
+                        font.family: Theme.fontFamily
+                    }
+
+                    // Feedback status indicator
+                    Item {
+                        width: parent.width
+                        height: 18
+
+                        Text {
+                            anchors.centerIn: parent
+                            visible: root.copiedFeedback !== ""
+                            text: root.copiedFeedback
+                            color: Theme.accent
+                            font.pixelSize: 11
+                            font.family: Theme.fontFamily
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

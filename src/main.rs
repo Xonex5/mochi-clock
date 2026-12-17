@@ -24,6 +24,10 @@ struct Settings {
     alarm_volume: u32,
     sound_file: Option<String>,
     pause_media: bool,
+    show_global_shortcuts: bool,
+    global_key_pause: Option<String>,
+    global_key_lap: Option<String>,
+    global_key_reset: Option<String>,
 }
 
 impl Default for Settings {
@@ -39,6 +43,10 @@ impl Default for Settings {
             alarm_volume: 80,
             sound_file: None,
             pause_media: true,
+            show_global_shortcuts: false,
+            global_key_pause: None,
+            global_key_lap: None,
+            global_key_reset: None,
         }
     }
 }
@@ -571,6 +579,30 @@ impl ChronoPlugin {
                 self.publish(ctx);
                 command.reply(Ok(()));
             }
+            "copy" => {
+                let text = command.args.str("text").unwrap_or_default().to_string();
+                if !text.is_empty() {
+                    let mut copied = false;
+                    if let Ok(mut child) = std::process::Command::new("wl-copy")
+                        .stdin(std::process::Stdio::piped())
+                        .spawn()
+                    {
+                        use std::io::Write;
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(text.as_bytes());
+                        }
+                        let _ = child.wait();
+                        copied = true;
+                    }
+                    if copied {
+                        command.reply(Ok(()));
+                    } else {
+                        command.answer(Ok(text.to_string()));
+                    }
+                } else {
+                    command.reply(Err("text required".into()));
+                }
+            }
             "launcher_search" => {
                 let query = command.args.str("query").unwrap_or("").trim();
                 let mut results = Vec::new();
@@ -900,6 +932,10 @@ impl ChronoPlugin {
                 "lap_count": self.stopwatch.laps.len(),
                 "last_lap": self.stopwatch.laps.last(),
                 "history": self.stopwatch.history,
+                "show_global_shortcuts": self.settings.show_global_shortcuts,
+                "global_key_pause": self.settings.global_key_pause.as_deref().unwrap_or("Super+K"),
+                "global_key_lap": self.settings.global_key_lap.as_deref().unwrap_or("Super+Shift+K"),
+                "global_key_reset": self.settings.global_key_reset.as_deref().unwrap_or("Super+Ctrl+R"),
             },
             "timer": timer_state,
         });

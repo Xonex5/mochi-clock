@@ -31,3 +31,14 @@
 
 # Automatically pause playing media when a timer finishes.
 # pause_media = true
+
+# Display global shortcuts in the stopwatch shortcuts card.
+# NOTE: Global shortcuts are bound in your window manager or compositor to run `mochi ipc chrono <command>`.
+# Set to true to show the Global column. Default is false.
+# show_global_shortcuts = true
+
+# Custom key labels to display in the Global column (defaults: Super+K, Super+Shift+K, Super+Ctrl+R)
+# global_key_pause = "Super+K"
+# global_key_lap = "Super+Shift+K"
+# global_key_reset = "Super+Ctrl+R"
+

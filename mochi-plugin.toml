@@ -107,6 +107,13 @@ name = "stopwatch_clear_history"
 description = "Clear stopwatch run history"
 
 [[actions]]
+name = "copy"
+description = "Copy text to clipboard"
+args = [
+    { name = "text", description = "Text to copy", kind = "string", optional = false }
+]
+
+[[actions]]
 name = "launcher_search"
 description = "Search timer and stopwatch actions for launcher"
 args = [

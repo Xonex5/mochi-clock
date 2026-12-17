@@ -46,11 +46,59 @@ mochi reload
 
 ## Global keybindings
 
-Added to `~/.config/hypr/config/bindings.lua`:
+On Wayland, global shortcuts are handled by your window manager or compositor by calling Mochi's IPC. You can bind any keys you prefer:
 
-- `SUPER + K`: Pause or resume stopwatch
-- `SUPER + SHIFT + K`: Record a lap
-- `SUPER + CTRL + R`: Reset stopwatch and save run to history
+### Hyprland (`~/.config/hypr/hyprland.conf`)
+
+```ini
+bind = SUPER, K, exec, mochi ipc chrono stopwatch_pause
+bind = SUPER SHIFT, K, exec, mochi ipc chrono stopwatch_lap
+bind = SUPER CTRL, R, exec, mochi ipc chrono stopwatch_reset
+```
+
+### Sway / i3 (`~/.config/sway/config`)
+
+```ini
+bindsym $mod+k exec mochi ipc chrono stopwatch_pause
+bindsym $mod+Shift+k exec mochi ipc chrono stopwatch_lap
+bindsym $mod+Ctrl+r exec mochi ipc chrono stopwatch_reset
+```
+
+### Niri (`~/.config/niri/config.kdl`)
+
+```kdl
+Mod+K { spawn "mochi" "ipc" "chrono" "stopwatch_pause"; }
+Mod+Shift+K { spawn "mochi" "ipc" "chrono" "stopwatch_lap"; }
+Mod+Ctrl+R { spawn "mochi" "ipc" "chrono" "stopwatch_reset"; }
+```
+
+### River (`~/.config/river/init`)
+
+```sh
+riverctl map normal Mod4 K spawn "mochi ipc chrono stopwatch_pause"
+riverctl map normal Mod4+Shift K spawn "mochi ipc chrono stopwatch_lap"
+riverctl map normal Mod4+Control R spawn "mochi ipc chrono stopwatch_reset"
+```
+
+### GNOME / KDE / Other Desktops
+
+Configure custom shortcuts in system settings to run:
+- Start / Pause: `mochi ipc chrono stopwatch_pause`
+- Record Lap: `mochi ipc chrono stopwatch_lap`
+- Reset: `mochi ipc chrono stopwatch_reset`
+
+### Displaying shortcuts in Mochi
+
+To show the Global column in the stopwatch card, add to `~/.config/mochi/config.toml`:
+
+```toml
+[module.chrono]
+show_global_shortcuts = true
+# Optional custom key labels:
+# global_key_pause = "Super+K"
+# global_key_lap = "Super+Shift+K"
+# global_key_reset = "Super+Ctrl+R"
+```
 
 ## Launcher commands
 
