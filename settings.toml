@@ -5,10 +5,12 @@
 # Default timer duration in minutes when started without arguments.
 # default_timer_minutes = 5
 
-# Clock time format ("%H:%M:%S", "%H:%M", etc.).
+# Clock time format for the Clock page and world clocks ("%H:%M:%S", "%H:%M", etc.).
+# Fields: %H %I %k %l %M %S, %p (AM/PM), %P (am/pm), %%; %-H %-I %-M %-S drop the zero.
 # clock_format = "%H:%M:%S"
 
-# 24-hour clock mode (true) or 12-hour AM/PM (false).
+# 24-hour clock (true) or 12-hour AM/PM (false): what the page's 12h/24h switch
+# starts on. The switch changes the hours in clock_format and keeps the rest.
 # clock_24h = true
 
 # Area next to the island for the bubble: "CenterRight", "CenterLeft", "Right", "Left".

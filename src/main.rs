@@ -456,7 +456,8 @@ impl ChronoPlugin {
         match action.as_str() {
             "status" => {
                 let here = Zoned::now();
-                let time_str = strftime(&self.settings.clock_format, &here);
+                let format = hour_format(&self.settings.clock_format, !self.settings.clock_24h);
+                let time_str = strftime(&format, &here);
                 let date_str = strftime(DATE_FORMAT, &here);
                 let sw_desc = if self.stopwatch.running {
                     let state = if self.stopwatch.paused {
@@ -1005,6 +1006,9 @@ impl ChronoPlugin {
         json!({
             "mode": self.mode,
             "clock": {
+                "twelve_hour": !self.settings.clock_24h,
+                "format_12h": hour_format(&self.settings.clock_format, true),
+                "format_24h": hour_format(&self.settings.clock_format, false),
                 "world_clocks": world_clocks(&self.selected_cities, &Zoned::now()),
                 "available_cities": city_catalog(),
                 "selected_cities": self.selected_cities,
@@ -1034,6 +1038,37 @@ fn strftime(format: &str, zoned: &Zoned) -> String {
     strtime::format(format, zoned)
         .or_else(|_| strtime::format("%H:%M:%S", zoned))
         .unwrap_or_default()
+}
+
+/// `format`, a clock_format, with 12-hour hours and AM/PM when `twelve`,
+/// or 24-hour hours without: the 12h/24h switch keeps the rest, like
+/// whether seconds show.
+fn hour_format(format: &str, twelve: bool) -> String {
+    let is_twelve = ["%I", "%-I", "%l", "%p", "%P"]
+        .iter()
+        .any(|field| format.contains(field));
+    if twelve == is_twelve {
+        return format.to_string();
+    }
+    if twelve {
+        // Unpadded, as 12-hour clocks write it: 9:05, not 09:05.
+        let hours = format
+            .replace("%-H", "%-I")
+            .replace("%H", "%-I")
+            .replace("%k", "%l");
+        format!("{hours} %p")
+    } else {
+        format
+            .replace(" %p", "")
+            .replace(" %P", "")
+            .replace("%p", "")
+            .replace("%P", "")
+            .replace("%-I", "%-H")
+            .replace("%I", "%H")
+            .replace("%l", "%k")
+            .trim_end()
+            .to_string()
+    }
 }
 
 /// The day as the clock writes it, like `Thursday, December 17, 2026`.
@@ -1611,6 +1646,17 @@ mod tests {
         assert_eq!(format_offset(4 * 3600 + 2700), "+4h45");
         assert_eq!(format_offset(-(3 * 3600 + 1800)), "-3h30");
         assert_eq!(format_offset(-1800), "-0h30");
+    }
+
+    #[test]
+    fn the_hour_switch_keeps_the_rest_of_the_clock_format() {
+        assert_eq!(hour_format("%H:%M:%S", false), "%H:%M:%S");
+        assert_eq!(hour_format("%H:%M:%S", true), "%-I:%M:%S %p");
+        assert_eq!(hour_format("%H:%M", true), "%-I:%M %p");
+        assert_eq!(hour_format("%-H:%M", true), "%-I:%M %p");
+        assert_eq!(hour_format("%I:%M %p", false), "%H:%M");
+        assert_eq!(hour_format("%l:%M%P", false), "%k:%M");
+        assert_eq!(hour_format("%I:%M %p", true), "%I:%M %p");
     }
 
     #[test]

@@ -132,7 +132,11 @@ Item {
         feedbackTimer.restart();
     }
 
-    property bool use12hFormat: false
+    // The 12h/24h switch: config.toml's clock_24h until it's picked.
+    property var picked12h: null
+    readonly property bool use12hFormat: picked12h ?? (clock.twelve_hour ?? false)
+    // config.toml's clock_format, with the hours made 12h or 24h.
+    readonly property string clockFormat: (use12hFormat ? clock.format_12h : clock.format_24h) ?? (use12hFormat ? "%-I:%M:%S %p" : "%H:%M:%S")
     property int timerMinutes: 5
     property int timerSeconds: 0
     property bool timerInitDone: false
@@ -144,22 +148,14 @@ Item {
         }
     }
 
-    function formatClockTime(h, m, s, is12h) {
-        if (h === undefined || m === undefined || s === undefined) return "00:00:00";
-        const mm = String(m).padStart(2, '0');
-        const ss = String(s).padStart(2, '0');
-        if (!is12h) {
-            return `${String(h).padStart(2, '0')}:${mm}:${ss}`;
-        }
-        const h12 = (h % 12) === 0 ? 12 : (h % 12);
-        const ampm = h >= 12 ? "PM" : "AM";
-        return `${h12}:${mm}:${ss} ${ampm}`;
+    function formatClockTime(h, m, s) {
+        return Chrono.strftime(root.clockFormat, h, m, s);
     }
 
     // The time in a zone `offset` seconds from UTC.
-    function formatCityTime(offset, is12h) {
+    function formatCityTime(offset) {
         const there = new Date(root.now + offset * 1000);
-        return root.formatClockTime(there.getUTCHours(), there.getUTCMinutes(), there.getUTCSeconds(), is12h);
+        return root.formatClockTime(there.getUTCHours(), there.getUTCMinutes(), there.getUTCSeconds());
     }
 
     component DayNightIcon: Item {
@@ -331,7 +327,7 @@ Item {
 
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
-                                text: root.formatClockTime(root.localNow.getHours(), root.localNow.getMinutes(), root.localNow.getSeconds(), root.use12hFormat)
+                                text: root.formatClockTime(root.localNow.getHours(), root.localNow.getMinutes(), root.localNow.getSeconds())
                                 color: Theme.foreground
                                 font.pixelSize: root.use12hFormat ? Theme.textDisplay * 1.25 : Theme.textDisplay * 1.45
                                 font.family: Theme.displayFamily
@@ -378,7 +374,7 @@ Item {
                                         { "value": "12h", "label": "12-Hour (AM/PM)" }
                                     ]
                                     current: root.use12hFormat ? "12h" : "24h"
-                                    onPicked: value => { root.use12hFormat = (value === "12h"); }
+                                    onPicked: value => { root.picked12h = (value === "12h"); }
                                 }
                             }
                         }
@@ -692,7 +688,7 @@ Item {
 
                                                 Text {
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    text: root.formatCityTime(model.utcOffset, root.use12hFormat)
+                                                    text: root.formatCityTime(model.utcOffset)
                                                     color: Theme.accent
                                                     font.pixelSize: root.use12hFormat ? Theme.textHeadline * 0.9 : Theme.textHeadline
                                                     font.family: Theme.displayFamily

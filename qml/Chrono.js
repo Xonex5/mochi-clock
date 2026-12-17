@@ -29,6 +29,35 @@ function formatTimer(ms) {
     return hours > 0 ? `${pad(hours)}:${rest}` : rest;
 }
 
+// A time of day as config.toml's clock_format writes it: %H, %I, %k, %l,
+// %M, %S, %p (AM/PM), %P (am/pm) and %%, with %-H, %-I, %-M and %-S
+// unpadded. Anything else stays as written.
+function strftime(format, hours, minutes, seconds) {
+    const twelve = hours % 12 === 0 ? 12 : hours % 12;
+    const values = {
+        "H": hours,
+        "I": twelve,
+        "M": minutes,
+        "S": seconds
+    };
+    return format.replace(/%(-?)([HIklMSpP%])/g, (whole, bare, field) => {
+        switch (field) {
+        case "k":
+            return `${hours}`.padStart(2, " ");
+        case "l":
+            return `${twelve}`.padStart(2, " ");
+        case "p":
+            return hours < 12 ? "AM" : "PM";
+        case "P":
+            return hours < 12 ? "am" : "pm";
+        case "%":
+            return "%";
+        default:
+            return bare ? `${values[field]}` : pad(values[field]);
+        }
+    });
+}
+
 // What's left of a timer at `now`.
 function timerLeft(timer, now) {
     if (!timer)
