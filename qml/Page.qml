@@ -1892,12 +1892,9 @@ Item {
                         radius: Theme.radiusMedium
                         color: Theme.raised
 
-                        property int currentVolume: root.alarmVolume
-                        onCurrentVolumeChanged: {
-                            if (!volSlider.dragging) {
-                                currentVolume = root.alarmVolume;
-                            }
-                        }
+                        // What the slider shows: the pointer's value while
+                        // dragging, then the plugin's once it catches up.
+                        readonly property int currentVolume: Math.round(volSlider.shown * 100)
 
                         Item {
                             anchors.fill: parent
@@ -1967,14 +1964,7 @@ Item {
                                     thickness: 6
                                     value: root.alarmVolume / 100
                                     fill: Theme.accent
-                                    onMoved: val => {
-                                        volumeCard.currentVolume = Math.round(val * 100);
-                                    }
-                                    onReleased: val => {
-                                        const v = Math.round(val * 100);
-                                        volumeCard.currentVolume = v;
-                                        Daemon.command("chrono", "timer_volume", [`${v}`]);
-                                    }
+                                    onReleased: val => Daemon.command("chrono", "timer_volume", [`${Math.round(val * 100)}`])
                                 }
                             }
                         }
