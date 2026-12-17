@@ -677,7 +677,7 @@ impl ChronoPlugin {
             }
             "timer_volume" => {
                 if let Some(vol) = command.args.int("volume") {
-                    self.alarm_volume = (vol as i64).clamp(0, 100) as u32;
+                    self.alarm_volume = vol.clamp(0, 100) as u32;
                     self.publish(ctx);
                     command.reply(Ok(()));
                 } else {
@@ -853,14 +853,14 @@ impl ChronoPlugin {
                     self.stopwatch.reset(&time_str);
                 } else if id == "timer_stop_all" {
                     self.timers.clear();
-                } else if let Some(rest) = id.strip_prefix("start:") {
-                    if let Some((dur, label)) = parse_duration_and_label(rest) {
-                        self.next_timer_id += 1;
-                        let tid = format!("t{}", self.next_timer_id);
-                        let timer = ActiveTimer::new(tid, label.unwrap_or_default(), dur);
-                        self.timers.push(timer);
-                        self.mode = "timer".to_string();
-                    }
+                } else if let Some(rest) = id.strip_prefix("start:")
+                    && let Some((dur, label)) = parse_duration_and_label(rest)
+                {
+                    self.next_timer_id += 1;
+                    let tid = format!("t{}", self.next_timer_id);
+                    let timer = ActiveTimer::new(tid, label.unwrap_or_default(), dur);
+                    self.timers.push(timer);
+                    self.mode = "timer".to_string();
                 }
                 self.sync_bubble(ctx);
                 self.publish(ctx);
