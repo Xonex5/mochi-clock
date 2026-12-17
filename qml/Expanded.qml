@@ -181,20 +181,20 @@ Item {
                 text: root.paused ? "Resume" : "Pause"
                 icon: root.paused ? "play" : "pause"
                 tone: root.paused ? "accent" : "neutral"
-                onClicked: Daemon.command("chrono", "timer_pause", [])
+                onClicked: Daemon.command("chrono", "timer_pause", [root.payload?.id ?? ""])
             }
 
             Button {
                 text: "+1m"
                 tone: "neutral"
-                onClicked: Daemon.command("chrono", "timer_add", ["1m"])
+                onClicked: Daemon.command("chrono", "timer_add", ["1m", root.payload?.id ?? ""])
             }
 
             Button {
                 text: "Stop"
                 icon: "stop"
                 tone: "danger"
-                onClicked: Daemon.command("chrono", "timer_stop", [])
+                onClicked: Daemon.command("chrono", "timer_stop", [root.payload?.id ?? ""])
             }
         }
 

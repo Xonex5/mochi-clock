@@ -314,12 +314,15 @@ struct ChronoPlugin {
     media_playing: bool,
     active_bubble: Option<BubbleId>,
     selected_cities: Vec<String>,
+    /// The timer last acted on: see [`ChronoPlugin::primary_timer`].
+    focused_timer: Option<String>,
 }
 
 impl ChronoPlugin {
-    /// The timer `id` names, or the active one without an id.
+    /// The timer `id` names, or the active one without an id or with an
+    /// empty one, which views send when they have none.
     fn timer_index(&self, id: Option<&str>) -> Result<usize, String> {
-        match id {
+        match id.filter(|id| !id.is_empty()) {
             Some(id) => self
                 .timers
                 .iter()
@@ -332,18 +335,17 @@ impl ChronoPlugin {
         }
     }
 
+    /// The timer the bubble and the card show, and actions without an id
+    /// act on: the one last paused, resumed or extended while it lasts,
+    /// else the running one that ends first, else the paused one with the
+    /// least left. Pausing it keeps it here, so Resume finds it again.
     fn primary_timer(&self) -> Option<&ActiveTimer> {
-        self.timers
-            .iter()
-            .filter(|t| t.running || t.paused)
-            .min_by_key(|t| t.left_secs)
-    }
-
-    fn primary_timer_mut(&mut self) -> Option<&mut ActiveTimer> {
-        self.timers
-            .iter_mut()
-            .filter(|t| t.running || t.paused)
-            .min_by_key(|t| t.left_secs)
+        let active = || self.timers.iter().filter(|t| t.running || t.paused);
+        self.focused_timer
+            .as_deref()
+            .and_then(|id| active().find(|t| t.id == id))
+            .or_else(|| active().filter(|t| !t.paused).min_by_key(|t| t.left_secs))
+            .or_else(|| active().min_by_key(|t| t.left_secs))
     }
 }
 
@@ -364,6 +366,7 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
         media_playing: false,
         active_bubble: None,
         selected_cities: vec!["paris".into(), "tokyo".into(), "new_york".into()],
+        focused_timer: None,
     };
 
     plugin.publish(&ctx);
@@ -487,6 +490,7 @@ impl ChronoPlugin {
             "timer_pause" => match self.timer_index(command.args.str("id")) {
                 Ok(index) => {
                     self.timers[index].toggle_pause();
+                    self.focused_timer = Some(self.timers[index].id.clone());
                     self.sync_bubble(ctx);
                     self.publish(ctx);
                     command.reply(Ok(()));
@@ -522,6 +526,7 @@ impl ChronoPlugin {
                 match self.timer_index(command.args.str("id")) {
                     Ok(index) => {
                         self.timers[index].add(extra);
+                        self.focused_timer = Some(self.timers[index].id.clone());
                         self.sync_bubble(ctx);
                         self.publish(ctx);
                         command.reply(Ok(()));
@@ -786,8 +791,9 @@ impl ChronoPlugin {
     }
 
     fn handle_bubble_click(&mut self, ctx: &ModuleCtx) {
-        if let Some(t) = self.primary_timer_mut() {
-            t.toggle_pause();
+        if let Ok(index) = self.timer_index(None) {
+            self.timers[index].toggle_pause();
+            self.focused_timer = Some(self.timers[index].id.clone());
         } else if self.stopwatch.running || self.stopwatch.paused {
             self.stopwatch.toggle_pause();
         }
@@ -876,6 +882,7 @@ impl ChronoPlugin {
             let t = primary.unwrap();
             let payload = json!({
                 "kind": "timer",
+                "id": t.id,
                 "text": t.formatted,
                 "label": t.label,
                 "paused": t.paused,
@@ -934,6 +941,7 @@ impl ChronoPlugin {
         let primary = self.primary_timer();
         let timer_state = if let Some(p) = primary {
             json!({
+                "id": p.id,
                 "running": true,
                 "paused": p.paused,
                 "left_secs": p.left_secs,
@@ -1582,6 +1590,51 @@ mod tests {
         }
         let numbers: Vec<usize> = stopwatch.history.iter().map(|run| run.index).collect();
         assert_eq!(numbers, [7, 6, 5, 4, 3]);
+    }
+
+    fn plugin_with(timers: Vec<ActiveTimer>) -> ChronoPlugin {
+        ChronoPlugin {
+            settings: Settings::default(),
+            mode: "timer".into(),
+            stopwatch: Stopwatch::new(),
+            timers,
+            next_timer_id: 0,
+            alarm_volume: 80,
+            media_playing: false,
+            active_bubble: None,
+            selected_cities: Vec::new(),
+            focused_timer: None,
+        }
+    }
+
+    #[test]
+    fn a_paused_timer_stays_active_so_resume_finds_it() {
+        let mut plugin = plugin_with(vec![
+            ActiveTimer::new("t1".into(), "Tea".into(), secs(60)),
+            ActiveTimer::new("t2".into(), "Pasta".into(), secs(600)),
+        ]);
+        assert_eq!(plugin.primary_timer().unwrap().id, "t1");
+
+        // What timer_pause without an id does.
+        let index = plugin.timer_index(None).unwrap();
+        plugin.timers[index].toggle_pause();
+        plugin.focused_timer = Some(plugin.timers[index].id.clone());
+        assert_eq!(plugin.primary_timer().unwrap().id, "t1");
+
+        // Gone, the next one takes over.
+        plugin.timers.remove(0);
+        assert_eq!(plugin.primary_timer().unwrap().id, "t2");
+    }
+
+    #[test]
+    fn a_running_timer_comes_before_a_paused_one() {
+        let mut short = ActiveTimer::new("t1".into(), String::new(), secs(30));
+        short.pause();
+        let plugin = plugin_with(vec![
+            short,
+            ActiveTimer::new("t2".into(), String::new(), secs(600)),
+        ]);
+        assert_eq!(plugin.primary_timer().unwrap().id, "t2");
     }
 
     #[test]

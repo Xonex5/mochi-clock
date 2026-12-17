@@ -72,19 +72,19 @@ Item {
                     Button {
                         text: "+1m"
                         tone: "ghost"
-                        onClicked: Daemon.command("chrono", "timer_add", ["1m"])
+                        onClicked: Daemon.command("chrono", "timer_add", ["1m", root.timer.id ?? ""])
                     }
 
                     Button {
                         icon: root.timer.paused ? "play" : "pause"
                         tone: root.timer.paused ? "accent" : "neutral"
-                        onClicked: Daemon.command("chrono", "timer_pause", [])
+                        onClicked: Daemon.command("chrono", "timer_pause", [root.timer.id ?? ""])
                     }
 
                     Button {
                         icon: "stop"
                         tone: "danger"
-                        onClicked: Daemon.command("chrono", "timer_stop", [])
+                        onClicked: Daemon.command("chrono", "timer_stop", [root.timer.id ?? ""])
                     }
                 }
 
