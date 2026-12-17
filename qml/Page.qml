@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Shapes
 import qs.island
-import "ClockHelper.js" as ClockHelper
 
 // Dedicated Hub Page view for Clock, Stopwatch, and Timer
 Item {

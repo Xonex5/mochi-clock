@@ -1,6 +1,5 @@
 import QtQuick
 import qs.island
-import "ClockHelper.js" as ClockHelper
 
 // Hub Card and Desktop Widget for Chrono (Timer and Stopwatch)
 Item {

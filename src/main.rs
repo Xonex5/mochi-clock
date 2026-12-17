@@ -429,14 +429,19 @@ impl ChronoPlugin {
             }
             "timer_start" => {
                 let input_str = command.args.str("duration").map(|s| s.to_string());
-                let explicit_label = command.args.str("label").map(|s| s.to_string());
+                let explicit_label = command
+                    .args
+                    .str("label")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
 
                 let (duration, parsed_label) = if let Some(ref s) = input_str {
                     match parse_duration_and_label(s) {
                         Some((d, l)) => (d, l),
                         None => {
                             command.reply(Err(format!(
-                                "invalid duration '{s}': use e.g. 5m, 90s, 1h 30m, 10:00"
+                                "invalid duration '{s}': use e.g. 5m, 90s, 1h30, 10 min, 10:00 (99h at most)"
                             )));
                             return;
                         }
@@ -501,7 +506,9 @@ impl ChronoPlugin {
                         self.publish(ctx);
                         command.reply(Ok(()));
                     } else {
-                        command.reply(Err(format!("invalid duration: {s}")));
+                        command.reply(Err(format!(
+                            "invalid duration '{s}': use e.g. 1m, 30s, 1h30 (99h at most)"
+                        )));
                     }
                 } else {
                     command.reply(Err("duration argument required".into()));
@@ -1242,137 +1249,165 @@ fn format_timer(d: Duration) -> String {
     }
 }
 
-fn is_duration_token(s: &str) -> bool {
-    let lower = s.to_lowercase();
-    if lower.ends_with('h') || lower.ends_with('m') || lower.ends_with('s') {
-        let num_part = &lower[..lower.len() - 1];
-        num_part.parse::<f64>().is_ok()
-    } else {
-        lower.parse::<f64>().is_ok()
+/// Seconds in a unit as people type it: `h`, `hr`, `hours`, `m`, `min`,
+/// `minutes`, `s`, `sec`, `seconds`, any case.
+fn unit_secs(unit: &str) -> Option<f64> {
+    match unit.to_ascii_lowercase().as_str() {
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600.0),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60.0),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1.0),
+        _ => None,
     }
 }
 
-fn parse_duration_and_label(input: &str) -> Option<(Duration, Option<String>)> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+/// The unit a bare number after `unit` counts in: minutes after hours, as
+/// in `1h30`, seconds after minutes.
+fn next_unit(unit: f64) -> f64 {
+    if unit >= 3600.0 { 60.0 } else { 1.0 }
+}
 
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
+/// One piece of a duration token: a number, a unit, or both, as in `5`,
+/// `min` and `5min`.
+#[derive(Debug, PartialEq)]
+struct Piece {
+    number: Option<f64>,
+    unit: Option<f64>,
+}
 
-    if tokens[0].contains(':') {
-        let dur = parse_duration(tokens[0])?;
-        let label = if tokens.len() > 1 {
-            Some(tokens[1..].join(" "))
+/// Splits a token like `1h30m`, `1h30`, `5min`, `10` or `min` into pieces,
+/// or `None` when it isn't part of a duration, like `Tea`.
+fn pieces(token: &str) -> Option<Vec<Piece>> {
+    let mut pieces = Vec::new();
+    let mut rest = token;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let number = if digits > 0 {
+            let number: f64 = rest[..digits].parse().ok()?;
+            Some(number)
         } else {
             None
         };
-        return Some((dur, label));
-    }
-
-    let mut dur_tokens = Vec::new();
-    let mut label_tokens = Vec::new();
-    let mut in_label = false;
-
-    for &tok in &tokens {
-        if in_label {
-            label_tokens.push(tok);
-            continue;
-        }
-
-        let is_dur = is_duration_token(tok);
-        if is_dur {
-            dur_tokens.push(tok);
+        rest = &rest[digits..];
+        let letters = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let unit = if letters > 0 {
+            Some(unit_secs(&rest[..letters])?)
         } else {
-            in_label = true;
-            label_tokens.push(tok);
+            None
+        };
+        rest = &rest[letters..];
+        if number.is_none() && unit.is_none() {
+            // Neither a digit nor a letter: `5m!` isn't a duration.
+            return None;
         }
+        pieces.push(Piece { number, unit });
     }
-
-    if dur_tokens.is_empty() {
-        return None;
-    }
-
-    let dur_str = dur_tokens.join(" ");
-    let dur = parse_duration(&dur_str)?;
-    let label = if label_tokens.is_empty() {
-        None
-    } else {
-        Some(label_tokens.join(" "))
-    };
-
-    Some((dur, label))
+    Some(pieces)
 }
 
-fn parse_duration(input: &str) -> Option<Duration> {
-    let s = input.trim().to_lowercase();
-    if s.is_empty() {
-        return None;
+/// `h:mm:ss` or `m:ss`, like `1:30:00` or `05:00`.
+fn parse_clock(token: &str) -> Option<Duration> {
+    let parts: Vec<u64> = token
+        .split(':')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    let total = match parts[..] {
+        [m, s] => m.checked_mul(60)?.checked_add(s)?,
+        [h, m, s] => h
+            .checked_mul(3600)?
+            .checked_add(m.checked_mul(60)?)?
+            .checked_add(s)?,
+        _ => return None,
+    };
+    capped_secs(total)
+}
+
+/// Reads a timer as people type it: a duration, then an optional label.
+/// The duration is `h:mm:ss` or `m:ss`, or numbers with units, spaced or
+/// not (`1h 30m`, `1h30m`, `1h30`, `5min`, `90sec`, `10 min`, `1.5h`); a
+/// number without a unit counts in minutes, or in the unit after the one
+/// before it. Words that aren't units start the label: `10 min Tea` is ten
+/// minutes labelled `Tea`. `None` without a duration, for zero, or past
+/// [`MAX_DURATION`].
+fn parse_duration_and_label(input: &str) -> Option<(Duration, Option<String>)> {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let first = *tokens.first()?;
+    let label = |from: usize| {
+        let label = tokens[from..].join(" ");
+        (!label.is_empty()).then_some(label)
+    };
+
+    if first.contains(':') {
+        let duration = parse_clock(first)?;
+        return (!duration.is_zero()).then(|| (duration, label(1)));
     }
 
-    if s.contains(':') {
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() == 2 {
-            let m: u64 = parts[0].trim().parse().ok()?;
-            let sec: u64 = parts[1].trim().parse().ok()?;
-            return capped_secs(m.checked_mul(60)?.checked_add(sec)?);
-        } else if parts.len() == 3 {
-            let h: u64 = parts[0].trim().parse().ok()?;
-            let m: u64 = parts[1].trim().parse().ok()?;
-            let sec: u64 = parts[2].trim().parse().ok()?;
-            let total = h
-                .checked_mul(3600)?
-                .checked_add(m.checked_mul(60)?)?
-                .checked_add(sec)?;
-            return capped_secs(total);
+    let mut secs = 0.0;
+    // A number still waiting for its unit, like `10` in `10 min`.
+    let mut pending: Option<f64> = None;
+    let mut last_unit: Option<f64> = None;
+    let mut used = 0;
+
+    'tokens: for token in &tokens {
+        let Some(pieces) = pieces(token) else {
+            break;
+        };
+        // A bare unit needs a number before it; a second bare number
+        // can't follow the first.
+        let fits = |piece: &Piece, pending: Option<f64>| match piece {
+            Piece { number: None, unit: Some(_) } => pending.is_some(),
+            Piece { number: Some(_), unit: None } => pending.is_none(),
+            _ => true,
+        };
+        let mut waiting = pending;
+        for piece in &pieces {
+            if !fits(piece, waiting) {
+                break 'tokens;
+            }
+            waiting = match piece {
+                Piece { number: Some(n), unit: None } => Some(*n),
+                _ => None,
+            };
         }
-    }
-
-    let mut total_secs: f64 = 0.0;
-    let mut matched = false;
-    let mut num_str = String::new();
-
-    for c in s.chars() {
-        if c.is_ascii_digit() || c == '.' {
-            num_str.push(c);
-        } else if c.is_alphabetic() {
-            if !num_str.is_empty() {
-                if let Ok(val) = num_str.parse::<f64>() {
-                    num_str.clear();
-                    match c {
-                        'h' => {
-                            total_secs += val * 3600.0;
-                            matched = true;
-                        }
-                        'm' => {
-                            total_secs += val * 60.0;
-                            matched = true;
-                        }
-                        's' => {
-                            total_secs += val;
-                            matched = true;
-                        }
-                        _ => {}
+        for piece in pieces {
+            match piece {
+                Piece { number: Some(n), unit: Some(unit) } => {
+                    if let Some(bare) = pending.take() {
+                        secs += bare * last_unit.map_or(60.0, next_unit);
                     }
+                    secs += n * unit;
+                    last_unit = Some(unit);
                 }
+                Piece { number: Some(n), unit: None } => pending = Some(n),
+                Piece { number: None, unit: Some(unit) } => {
+                    secs += pending.take().unwrap_or_default() * unit;
+                    last_unit = Some(unit);
+                }
+                Piece { number: None, unit: None } => unreachable!("pieces never makes one"),
             }
         }
+        used += 1;
     }
 
-    if matched {
-        return capped_secs_f64(total_secs.max(1.0));
+    if used == 0 {
+        return None;
     }
-
-    if let Ok(num) = s.parse::<f64>() {
-        if num > 0.0 {
-            return capped_secs_f64((num * 60.0).max(1.0));
-        }
+    if let Some(bare) = pending {
+        secs += bare * last_unit.map_or(60.0, next_unit);
     }
+    let duration = capped_secs_f64(secs)?;
+    (!duration.is_zero()).then(|| (duration, label(used)))
+}
 
-    None
+/// A duration alone, like `timer_add` takes: no label after it.
+fn parse_duration(input: &str) -> Option<Duration> {
+    match parse_duration_and_label(input)? {
+        (duration, None) => Some(duration),
+        (_, Some(_)) => None,
+    }
 }
 
 /// `secs` as a duration, or `None` past [`MAX_DURATION`].
@@ -1428,6 +1463,7 @@ mod tests {
         for input in [
             "inf",
             "1e99",
+            "1e99m",
             "99999999999999999999m",
             "99999999999999999999",
             "18446744073709551615:00",
@@ -1444,6 +1480,73 @@ mod tests {
         assert_eq!(parse_duration("99h"), Some(MAX_DURATION));
         assert_eq!(parse_duration("5m"), Some(Duration::from_secs(300)));
         assert_eq!(parse_duration("10:00"), Some(Duration::from_secs(600)));
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn durations_parse_as_people_type_them() {
+        for (input, expected) in [
+            ("90s", 90),
+            ("90sec", 90),
+            ("90 seconds", 90),
+            ("5", 300),
+            ("5m", 300),
+            ("5min", 300),
+            ("5 min", 300),
+            ("5 MIN", 300),
+            ("1h", 3600),
+            ("1.5h", 5400),
+            ("1h30m", 5400),
+            ("1h 30m", 5400),
+            ("1h30", 5400),
+            ("1h 30", 5400),
+            ("1 hour 30 minutes", 5400),
+            ("2m30", 150),
+            ("1h30m15s", 5415),
+            ("05:00", 300),
+            ("1:30:00", 5400),
+            ("0.5m", 30),
+        ] {
+            assert_eq!(parse_duration(input), Some(secs(expected)), "{input}");
+        }
+    }
+
+    #[test]
+    fn words_after_the_duration_are_its_label() {
+        assert_eq!(
+            parse_duration_and_label("10 min Tea"),
+            Some((secs(600), Some("Tea".into())))
+        );
+        assert_eq!(
+            parse_duration_and_label("15m Green tea"),
+            Some((secs(900), Some("Green tea".into())))
+        );
+        assert_eq!(
+            parse_duration_and_label("25 Pomodoro"),
+            Some((secs(1500), Some("Pomodoro".into())))
+        );
+        assert_eq!(
+            parse_duration_and_label("10:00 Pasta"),
+            Some((secs(600), Some("Pasta".into())))
+        );
+        assert_eq!(parse_duration_and_label("1h30"), Some((secs(5400), None)));
+        // A second bare number is the label, not more minutes.
+        assert_eq!(
+            parse_duration_and_label("5 10"),
+            Some((secs(300), Some("10".into())))
+        );
+    }
+
+    #[test]
+    fn nonsense_is_not_a_duration() {
+        for input in ["", "   ", "Tea", "min", "0", "0m", "0:00", "5x", "1.2.3m", "-5m", "1:2:3:4", "5m!"] {
+            assert_eq!(parse_duration_and_label(input), None, "{input:?}");
+        }
+        // timer_add takes a duration alone.
+        assert_eq!(parse_duration("5m Tea"), None);
     }
 
     #[test]
